@@ -87,7 +87,7 @@ def worker_command(arguments):
     executable = Path(sys.executable)
     if executable.name.lower() == "pythonw.exe":
         executable = executable.with_name("python.exe")
-    return str(executable), [str(SOURCE / "downloader.py"), *arguments]
+    return str(executable), [str(SOURCE / "engine_runner.py"), *arguments]
 
 
 def tool(name):

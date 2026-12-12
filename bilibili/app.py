@@ -18,7 +18,9 @@ from download_service import AccountService, DownloadManager
 from export_preferences import AUDIO_BITRATES, IMAGE_FORMATS, VIDEO_FORMATS, export_preferences
 from library_page import LibraryPage
 from media_library import LibraryStore
-from platform_links import PLATFORMS, download_link
+from platform_links import PLATFORMS, download_link, download_links, playlist_link
+from transfer_ui import OptionsDialog, QueueDialog, combo
+from queue_store import friendly_failure
 from runtime_paths import APP_DIR, FROZEN, data_dir, output_dir, read_settings, save_output, save_settings
 from storage_ui import StorageController
 from ui_theme import COLORS, DIALOG, HOME, METRICS, RAIL, ROOT, SPACE, icon, stylesheet
@@ -85,6 +87,16 @@ class TransferPage(QWidget):
         self.url.setMinimumWidth(0)
         self.url.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         row.addWidget(self.url, 1)
+        self.options_button = QToolButton()
+        self.options_button.setObjectName("pasteAction")
+        self.options_button.setIcon(icon("options", COLORS["text"]))
+        self.options_button.setIconSize(QSize(METRICS["nav_icon"], METRICS["nav_icon"]))
+        self.options_button.setFixedSize(HOME["action_size"], HOME["action_size"])
+        self.options_button.setToolTip("下载选项与预览")
+        self.options_button.setAccessibleName("下载选项与预览")
+        self.options_button.hide()
+        self.url.textChanged.connect(lambda text: self.options_button.setVisible(bool(text.strip())))
+        row.addWidget(self.options_button)
         self.paste = QToolButton()
         self.paste.setObjectName("pasteAction")
         self.paste.setIcon(icon("clipboard", COLORS["text"]))
@@ -144,6 +156,9 @@ class TransferPage(QWidget):
         self.details.hide()
         body.addWidget(self.details)
         actions = QHBoxLayout()
+        self.pause_button = QPushButton("暂停")
+        self.pause_button.hide()
+        actions.addWidget(self.pause_button)
         self.cancel_button = QPushButton("取消")
         self.cancel_button.clicked.connect(self.cancel)
         self.cancel_button.hide()
@@ -162,7 +177,13 @@ class TransferPage(QWidget):
         self.view_button.clicked.connect(self.show_library)
         self.view_button.hide()
         actions.addWidget(self.view_button)
+        self.fix_button = QPushButton("更改目录")
+        self.fix_button.hide()
+        actions.addWidget(self.fix_button)
         actions.addStretch()
+        self.tasks_button = QPushButton("任务列表")
+        self.tasks_button.setObjectName("link")
+        actions.addWidget(self.tasks_button)
         body.addLayout(actions)
         queue_row = QHBoxLayout()
         self.queue_label = text_label("", role="muted", wrap=True)
@@ -206,13 +227,18 @@ class TransferPage(QWidget):
     def render(self, task):
         self.last_task = task
         self.task_panel.show()
-        self.task_title.setText(task.title)
+        self.task_title.setText(task.platform.label + " · 解析未完成" if task.state == "failed" and task.title == "正在解析作品" else task.title)
         self.task_status.setText(task.message)
-        active = task.state in {"running", "saving"}
+        active = task.state in {"running", "saving", "resolving"}
         percentage = min(100, round(task.downloaded * 100 / task.total)) if task.total else 0
         label, tone, image = {
             "running": ("下载中", "active", "nav-download"),
             "saving": ("正在入库", "active", "nav-library"),
+            "resolving": ("解析中", "active", "nav-download"),
+            "skipped": ("已跳过", "neutral", "check"),
+            "paused": ("已暂停", "neutral", "pause"),
+            "pausing": ("暂停中", "neutral", "pause"),
+            "cancelling": ("取消中", "neutral", "nav-download"),
             "done": ("已完成", "success", "check"),
             "failed": ("下载失败", "danger", "alert"),
             "cancelled": ("已取消", "neutral", "nav-download"),
@@ -224,10 +250,15 @@ class TransferPage(QWidget):
         set_tone(self.progress, tone)
         self.task_icon.set_icon(image, tone)
         self.progress.setVisible(active or task.state == "done")
-        self.cancel_button.setVisible(task.state == "running")
+        self.pause_button.setVisible(task.state in {"queued", "running", "paused", "resolving"})
+        self.pause_button.setText("继续" if task.state == "paused" else "暂停")
+        self.cancel_button.setVisible(task.state in {"running", "resolving", "queued", "paused"})
         self.cancel_button.setEnabled(not task.cancelled)
         self.retry_button.setVisible(task.state in {"failed", "cancelled"})
-        self.login_button.setVisible(task.state == "failed" and not getattr(task, "local_path", ""))
+        problem = getattr(task, "problem", "") or friendly_failure(task.message)[0]
+        self.login_button.setVisible(task.state == "failed" and problem == "login" and not task.local_path)
+        self.fix_button.setVisible(task.state == "failed" and problem in {"disk", "engine", "unavailable"})
+        self.fix_button.setText({"disk": "更改目录", "engine": "解析内核", "unavailable": "打开原作品"}.get(problem, ""))
         if getattr(task, "mode", "video") == "audio" and task.state == "running":
             self.task_badge.setText("提取中")
         elif getattr(task, "mode", "video") == "audio" and task.state == "failed":
@@ -240,7 +271,16 @@ class TransferPage(QWidget):
             self.progress.setValue(100 if task.state == "done" else percentage)
         if task.state == "done" and task.result:
             result = task.result
-            self.details.setText((clock_text(result.get("duration")) + " · " if result.get("duration") else "图文作品 · ") + size_text(result["size"]))
+            if result.get("content_type") == "gallery":
+                values = [f"{result[key]} {unit}" for key, unit in (
+                    ("image_count", "张图片"), ("live_photo_count", "段实况"), ("music_count", "首配乐")) if result.get(key)]
+            elif result.get("duration"):
+                values = [clock_text(result["duration"])]
+            else:
+                values = ["封面"]
+            if result.get("subtitle_path"):
+                values.append("含字幕")
+            self.details.setText(" · ".join(values + [size_text(result["size"])]))
         elif task.total:
             details = f"{size_text(task.downloaded)} / {size_text(task.total)} · {percentage}%"
             if active:
@@ -321,8 +361,8 @@ class SettingsDialog(QDialog):
         for value in VIDEO_FORMATS:
             self.video_format.addItem(value.upper() + ("（默认）" if value == "mp4" else ""), value)
         self.image_format = NoWheelComboBox()
-        for value in IMAGE_FORMATS:
-            self.image_format.addItem({"png": "PNG（默认）", "jpg": "JPEG", "webp": "WebP"}[value], value)
+        for value in (*IMAGE_FORMATS, "original"):
+            self.image_format.addItem({"png": "PNG（默认）", "jpg": "JPEG", "webp": "WebP", "original": "原始格式"}[value], value)
         self.audio_bitrate = NoWheelComboBox()
         for value in AUDIO_BITRATES:
             self.audio_bitrate.addItem(f"{value} kbps", value)
@@ -336,6 +376,16 @@ class SettingsDialog(QDialog):
             row.addWidget(field, 1)
             body.addLayout(row)
             field.currentIndexChanged.connect(self.configure_exports)
+        self.quality = combo("默认画质上限", [("自动最佳", 0), ("2160p · 4K", 2160), ("1440p", 1440),
+                                             ("1080p", 1080), ("720p", 720)], chosen.get("quality", 0))
+        self.parallel = combo("同时下载", [(f"{v} 项", v) for v in range(1, 5)], window.downloads.workers)
+        for title, field in (("默认画质上限", self.quality), ("同时下载", self.parallel)):
+            row = QHBoxLayout()
+            row.addWidget(text_label(title), 1)
+            row.addWidget(field, 1)
+            body.addLayout(row)
+        self.quality.currentIndexChanged.connect(lambda: save_settings(quality=self.quality.currentData()))
+        self.parallel.currentIndexChanged.connect(lambda: window.downloads.set_limit(self.parallel.currentData()))
         layout.addWidget(exports)
         account, body = panel()
         body.addWidget(text_label("账号与登录", role="sectionTitle"))
@@ -378,6 +428,12 @@ class SettingsDialog(QDialog):
         logs = QPushButton("诊断日志")
         logs.clicked.connect(window.show_logs)
         row.addWidget(logs)
+        kernel = QPushButton("解析内核")
+        kernel.clicked.connect(window.engine_dialog)
+        row.addWidget(kernel)
+        tasks = QPushButton("任务列表")
+        tasks.clicked.connect(window.show_tasks)
+        row.addWidget(tasks)
         row.addStretch()
         close = QPushButton("完成")
         close.setObjectName("primary")
@@ -528,6 +584,8 @@ class DownloadWindow(QMainWindow):
         self.library.model.record_changed.connect(self.download_page.update_recent)
         self.library.open_requested.connect(self.open_media)
         self.library.extract_audio_requested.connect(self.extract_audio)
+        self.library.redownload_requested.connect(self.redownload)
+        self.library.transcribe_requested.connect(self.transcribe)
         self.download_page.open_requested.connect(self.open_media)
         self.library.download_requested.connect(lambda: self.set_page(0))
         self.library.output_changed.connect(self.choose_output)
@@ -565,7 +623,11 @@ class DownloadWindow(QMainWindow):
         for page, mode in ((self.download_page, "video"), (self.audio_page, "audio")):
             page.cancel.connect(lambda mode=mode: self.cancel_transfer(mode))
             page.retry.connect(lambda page=page: self.retry_download(page))
-            page.login.connect(self.open_settings)
+            page.login.connect(lambda p=page: self.login_for_task(p))
+            page.pause_button.clicked.connect(lambda checked=False, p=page: self.toggle_task(p))
+            page.fix_button.clicked.connect(lambda checked=False, p=page: self.fix_task(p))
+            page.tasks_button.clicked.connect(self.show_tasks)
+            page.options_button.clicked.connect(lambda checked=False, p=page, m=mode: self.options(p, m))
             page.show_library.connect(lambda: self.set_page(1))
             page.clear_queue.connect(lambda mode=mode: self.downloads.clear_queue(mode))
         self.set_page(0)
@@ -580,6 +642,14 @@ class DownloadWindow(QMainWindow):
         if self.storage.service.pending():
             self.downloads.output_locked = True
             QTimer.singleShot(0, self.storage.recover)
+        self.queue_shortcut = QShortcut(QKeySequence("Ctrl+J"), self)
+        self.queue_shortcut.activated.connect(self.show_tasks)
+        if not command_factory:
+            self.downloads.restore()
+            for page, mode in ((self.download_page, "video"), (self.audio_page, "audio")):
+                first = next((t for t in self.downloads.queue if t.mode == mode), None)
+                if first:
+                    page.render(first)
         self.stall_timer = QTimer(self)
         self.stall_timer.setInterval(1000)
         self.stall_timer.timeout.connect(self.update_stall)
@@ -656,6 +726,81 @@ class DownloadWindow(QMainWindow):
         self.navigation[2].setText("软件更新 ●" if available else "软件更新")
         self.rail_navigation[2].setToolTip("软件更新 · 有新版本" if available else "软件更新")
 
+    def show_tasks(self):
+        dialog = QueueDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def engine_dialog(self):
+        from engine_ui import EngineDialog
+        dialog = EngineDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def transcribe(self, item):
+        from ai_subtitles import TranscribeDialog
+        if self.storage.running or self.closing:
+            return
+        dialog = TranscribeDialog(self, item)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def redownload(self, url):
+        if not self.closing and not self.updater.installing:
+            self.set_page(0)
+            self._feedback_page = self.download_page
+            self.url.setText(url)
+            task = self.downloads.submit(url, force=True)
+            if task:
+                self.render_task(task)
+
+    def login_for_task(self, page):
+        task = page.last_task
+        if task and not task.local_path:
+            try:
+                self.accounts.open_login(task.platform.key, task.url)
+            except Exception as exc:
+                page.reject_input("网页登录组件未能打开，" + str(exc))
+
+    def fix_task(self, page):
+        task = page.last_task
+        if task and task.problem == "disk":
+            self.library.choose_output()
+        elif task and task.problem == "unavailable" and not task.local_path:
+            QDesktopServices.openUrl(QUrl(task.url))
+        else:
+            self.engine_dialog()
+
+    def toggle_task(self, page):
+        task = page.last_task
+        if task:
+            if task.state == "paused":
+                self.downloads.resume(task)
+            else:
+                self.downloads.interrupt(task, pause=True)
+
+    def options(self, page, mode):
+        self._feedback_page = page
+        if self.closing or self.updater.installing or self.downloads.output_locked:
+            page.reject_input("请等待当前更新或目录迁移完成。")
+            return
+        if not download_links(page.url.text()) and not playlist_link(page.url.text()):
+            page.reject_input("请先粘贴有效作品链接。")
+            return
+        dialog = OptionsDialog(self, page.url.text(), mode)
+        accepted = dialog.exec()
+        dialog.deleteLater()
+        if not accepted:
+            return
+        page.input_message.hide()
+        tasks = self.downloads.submit_batch(dialog.selected, mode=mode, options=dialog.result_options)
+        first, added = tasks[0] if tasks else None, len(tasks)
+        if first:
+            self.render_task(first)
+        if len(dialog.selected) > 1:
+            page.reject_input(f"已加入 {added} 项 · 已跳过 {len(dialog.selected)-added} 项")
+        return first
+
     def submit_link(self, text):
         return self.submit_transfer(text, self.download_page, "video")
 
@@ -668,6 +813,8 @@ class DownloadWindow(QMainWindow):
             page.reject_input("正在准备更新，请等待新版启动后再操作。")
             return None
         page.input_message.hide()
+        if len(download_links(text)) > 1 or playlist_link(text):
+            return self.options(page, mode)
         task = self.downloads.submit(text, mode=mode)
         if task:
             self.render_task(task)
@@ -694,20 +841,34 @@ class DownloadWindow(QMainWindow):
     def render_task(self, task):
         # A task updates its own page, including while the other page is active.
         page = self.audio_page if getattr(task, "mode", "video") == "audio" else self.download_page
-        if page.last_task is not None and getattr(page.last_task, "created", 0) > getattr(task, "created", 0):
-            return
+        mode = getattr(task, "mode", "video")
         active = self.downloads.active
-        if active and active is not task and active.mode == getattr(task, "mode", "video"):
+        if active and active.mode != mode:
+            active = None
+        lead = next((t for t, _ in getattr(self.downloads, "running", {}).values() if t.mode == mode), active)
+        if lead and lead is not task:
+            if page.last_task is not lead and getattr(lead, "state", "") == "running":
+                page.render(lead)
+            return
+        newer = page.last_task
+        if (not lead and newer and getattr(newer, "created", 0) > getattr(task, "created", 0)
+                and getattr(task, "state", "") not in {"running", "queued", "resolving"}):
             return
         page.render(task)
 
     def cancel_transfer(self, mode):
-        if self.downloads.active and self.downloads.active.mode == mode:
+        task = (self.audio_page if mode == "audio" else self.download_page).last_task
+        if task and task.mode == mode:
+            self.downloads.interrupt(task)
+        elif self.downloads.active and self.downloads.active.mode == mode:
             self.downloads.cancel_current()
 
     def render_queue(self):
         for page, mode in ((self.download_page, "video"), (self.audio_page, "audio")):
-            count = sum(task.mode == mode for task in self.downloads.queue)
+            count = sum(t.mode == mode and t.state not in {"paused", "cancelled"} for t in self.downloads.queue)
+            if hasattr(page, "tasks_button"):
+                outstanding = sum(t.mode == mode and t.state in {"queued","running","resolving","paused","failed"} for t in self.downloads.tasks())
+                page.tasks_button.setText("任务列表" + (f"  {outstanding}" if outstanding > 1 else ""))
             page.queue_label.setText(f"等待 {count}" if count else "")
             page.queue_label.setVisible(bool(count))
             page.clear_queue_button.setVisible(bool(count))
@@ -774,7 +935,7 @@ class DownloadWindow(QMainWindow):
         dialog = QMessageBox(self.player_dialog or self)
         dialog.setWindowTitle("删除" + kind)
         dialog.setTextFormat(Qt.PlainText)
-        dialog.setText("删除这" + ("张" if asset["kind"] == "image" else "个") + kind + "？本地文件也会删除。")
+        dialog.setText("删除这" + ("张" if asset["kind"] == "image" else "个") + kind + "？本地文件也会删除，无法撤销。")
         dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
         dialog.setDefaultButton(QMessageBox.Cancel)
         if dialog.exec() != QMessageBox.Yes:
@@ -813,7 +974,7 @@ class DownloadWindow(QMainWindow):
             return
         if item["kind"] == "audio":
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(item["path"]).resolve()))):
-                QMessageBox.information(self, "未能打开音频", "请为 MP3 选择默认播放器，或在保存文件夹中打开此文件。")
+                QMessageBox.information(self, "未能打开音频", "请为该音频选择默认播放器，或在保存文件夹中打开此文件。")
             return
         try:
             from media_player import GalleryDialog, PlayerDialog
@@ -872,7 +1033,7 @@ class DownloadWindow(QMainWindow):
     def closeEvent(self, event):
         if not self.closing:
             if not self.install_exit and (self.downloads.busy() or (self.updater.busy() and self.updater.mode == "downloading")):
-                reply = QMessageBox.question(self, "任务进行中", "关闭窗口会取消未完成的任务。确定关闭？", QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+                reply = QMessageBox.question(self, "任务进行中", "未完成的下载将在下次启动时等待继续。确定关闭？", QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
                 if reply != QMessageBox.Yes:
                     event.ignore()
                     return
@@ -898,7 +1059,7 @@ class DownloadWindow(QMainWindow):
 
     def _jobs_running(self):
         return bool(self.downloads.active or self.updater.busy() or self.background.active
-                    or self.library.pool.active or self.downloads.catalogue_jobs.active
+                    or self.library.pool.active or self.downloads.catalogue_jobs.active or self.downloads.lookup_jobs.active
                     or (self.accounts.process and self.accounts.process.state() != QProcess.NotRunning))
 
     def _finish_close(self):
@@ -908,6 +1069,8 @@ class DownloadWindow(QMainWindow):
 
 
 def main():
+    if "--preview-2.6" in sys.argv and read_settings().get("output"):
+        os.environ.pop("VIDEO_DOWNLOADER_OUTPUT", None)
     QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     app.setFont(QFont("Segoe UI", 10))
@@ -930,7 +1093,10 @@ def main():
     server = QLocalServer()
     server.listen(server_name)
     try:
-        window = DownloadWindow(auto_scan=not verification, restore_web_login=not verification)
+        startup = not verification and "--preview-2.6" not in sys.argv
+        if "--preview-2.6" in sys.argv and "auto_login" not in read_settings():
+            save_settings(auto_login=False, auto_update=False)
+        window = DownloadWindow(auto_scan=startup, restore_web_login=startup)
     except Exception as error:
         QMessageBox.critical(None, "视频下载器未能启动", "无法读取本地视频库或配置，现有文件已保留。\n\n" + str(error))
         return 1

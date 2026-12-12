@@ -13,6 +13,7 @@ import time
 from yt_dlp.extractor.tiktok import DouyinIE as UpstreamDouyinIE
 from yt_dlp.utils import ExtractorError
 from yt_dlp.networking import Request
+from yt_dlp.networking.exceptions import CertificateVerifyError, TransportError
 from douyin_gallery import gallery_info, gallery_proxies
 from runtime_paths import tool
 
@@ -57,16 +58,21 @@ def share_note_detail(webpage, video_id):
     return None
 
 
-def share_note_gallery(item):
+def share_note_gallery(item, *, asset_kind="all", indices=()):
     # The share page can omit LivePhoto clips even for a mixed album. Only
     # accept the known still-image variant here. Never infer a clip from a cover.
     images = item.get('images')
     if not isinstance(images, list) or not images:
         return None
     photos = []
-    for image in images:
+    for index, image in enumerate(images, 1):
+        if (asset_kind == "music" or (indices and index not in indices)
+                or (asset_kind == "cover" and index != (min(indices) if indices else 1))):
+            photos.append(None)  # Keep platform indices for an explicit partial export.
+            continue
         if (not isinstance(image, dict) or not str(image.get('uri')).startswith('tos-cn-i-')
-                or image.get('clip_type') == 3 or image.get('video') or image.get('video_play_addr')):
+                or (asset_kind not in ("images", "cover")
+                    and (image.get('clip_type') == 3 or image.get('video') or image.get('video_play_addr')))):
             raise ExtractorError('分享页无法确认图文是否包含完整实况，请稍后重试。', expected=True)
         urls = image.get('url_list')
         if not isinstance(urls, list):
@@ -77,7 +83,7 @@ def share_note_gallery(item):
             return None
         photos.append(dict(uri=image['uri'], url_list=urls, width=image.get('width'), height=image.get('height')))
 
-    music = item.get('music') or {}
+    music = (item.get('music') or {}) if asset_kind in ("all", "music") else {}
     if not isinstance(music, dict):
         return None
     # Some notes use video.play_addr.uri for the MP3, while url_list points
@@ -99,7 +105,9 @@ def share_note_gallery(item):
         if isinstance(uri, str) and re.fullmatch(
                 r'https://[\w.-]+\.douyinstatic\.com/obj/ies-music/\d+\.mp3(?:\?[^#]*)?', uri):
             music = dict(music, play_url={'url_list': [uri]})
-    return gallery_info(dict(aweme_id=item['aweme_id'], desc=item.get('desc'), images=photos, music=music))
+    return gallery_info(dict(aweme_id=item['aweme_id'], desc=item.get('desc'), images=photos, music=music,
+                             author=item.get('author'), create_time=item.get('create_time')),
+                        asset_kind=asset_kind, indices=indices)
 
 
 def probe_audio(fmt, duration):
@@ -181,6 +189,9 @@ FFmpegMerger maps only the chosen video track and chosen audio track, with copy.
 class DouyinIE(UpstreamDouyinIE):
     # Keeping the upstream class key replaces just Douyin in YoutubeDL's registry.
     _VALID_URL = r"https?://(?:www\.)?douyin\.com/(?:video|note|slides)/(?P<id>\d+)"
+    asset_kind = "all"
+    gallery_indices = ()
+    metadata_only = False
 
     def _gallery(self, video_id):
         # This is the slides endpoint used by Douyin's own mobile share page.
@@ -198,7 +209,7 @@ class DouyinIE(UpstreamDouyinIE):
                          "Referer": f"https://www.iesdouyin.com/share/note/{video_id}/"})
             detail = find_requested_video(data, video_id)
             if detail:
-                result = gallery_info(detail)
+                result = gallery_info(detail, asset_kind=self.asset_kind, indices=self.gallery_indices)
                 if result:
                     return result
         return None
@@ -207,18 +218,28 @@ class DouyinIE(UpstreamDouyinIE):
         url = f'https://www.iesdouyin.com/share/note/{video_id}/'
         proxies = gallery_proxies()
         # The mobile site sometimes returns a shell with just the item ID.
-        # Retry only those pages, never an explicit access or verification gate.
+        # fatal=False masks both blocked requests and interrupted reads as False.
+        # Retry one confirmed transport failure, never an access or certificate failure.
+        retried_transport = False
         for attempt in range(5):
             if attempt:
                 time.sleep(0.25 * attempt)
-            html = self._download_webpage(
-                Request(url, proxies=proxies), video_id, fatal=False,
-                note='正在从抖音分享页读取图文与配乐', headers={'User-Agent': MOBILE_USER_AGENT})
+            try:
+                html = self._download_webpage(
+                    Request(url, proxies=proxies), video_id, fatal=True,
+                    note='正在从抖音分享页读取图文与配乐', headers={'User-Agent': MOBILE_USER_AGENT})
+            except (ExtractorError, TransportError) as exc:
+                error = exc.cause if isinstance(exc, ExtractorError) else exc
+                if (retried_transport or not isinstance(error, TransportError)
+                        or isinstance(error, CertificateVerifyError)):
+                    raise
+                retried_transport = True
+                continue
             item = share_note_detail(html, video_id)
             if item is None:
                 break
             if item:
-                return share_note_gallery(item)
+                return share_note_gallery(item, asset_kind=self.asset_kind, indices=self.gallery_indices)
         return None
 
     def _real_extract(self, url):
@@ -236,12 +257,14 @@ class DouyinIE(UpstreamDouyinIE):
                 headers={"User-Agent": MOBILE_USER_AGENT})
             detail = find_requested_video(data, video_id)
             if detail:
-                gallery = gallery_info(detail)
+                gallery = gallery_info(detail, asset_kind=self.asset_kind, indices=self.gallery_indices)
                 if gallery:
                     return gallery
             if detail and detail.get("video"):
                 info = self._parse_aweme_video_app(detail)
                 if info.get("formats"):
+                    if self.metadata_only:
+                        return info
                     # AVC and HEVC versions of the same post can have different
                     # audio bitrates. Compare one full-length candidate per codec.
                     candidates = {}

@@ -1,6 +1,6 @@
 {
-  "version": "2.1.7",
-  "android_version": "1.0.10",
-  "android_version_code": 110,
+  "version": "2.6.0",
+  "android_version": "1.1.0",
+  "android_version_code": 1100,
   "repository": "WKing-1217/video-downloader"
 }

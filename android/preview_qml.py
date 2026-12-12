@@ -24,6 +24,9 @@ class Preview(QObject):
         super().__init__()
         self._page = 0
         self._links = ["", ""]
+        self._options = {}
+        self._tasks = []
+        self._preview = {}
         self._video = "mp4"
         self._image = "png"
         self._bitrate = 192
@@ -56,6 +59,16 @@ class Preview(QObject):
         self._auto_update = value
         self.changed.emit()
 
+    def set_options(self, value):
+        self._options = value
+        self.changed.emit()
+
+    options = Property("QVariantMap", lambda s: s._options, set_options, notify=changed)
+    preview = Property("QVariantMap", lambda s: s._preview, notify=changed)
+    tasks = Property("QVariantList", lambda s: s._tasks, notify=changed)
+    canPause = Property(bool, lambda s: False, notify=changed)
+    queuePaused = Property(bool, lambda s: bool(s._tasks), notify=changed)
+    mayLogin = Property(bool, lambda s: False, notify=changed)
     page = Property(int, lambda s: s._page, set_page, notify=changed)
     link = Property(str, lambda s: s._links[1 if s._page == 1 else 0], set_link, notify=changed)
     platform = Property(str, lambda s: "", notify=changed)
@@ -85,8 +98,10 @@ class Preview(QObject):
     autoUpdate = Property(bool, lambda s: s._auto_update, set_auto_update, notify=changed)
 
     libraryItems = Property("QVariantList", lambda s: [
-        {"id": "example-video", "title": "示例视频", "kind": "video", "details": "视频 · 00:40", "assetCount": 1},
+        {"id": "example-video", "title": "示例视频", "kind": "video", "details": "视频 · 00:40", "assetCount": 1,
+         "source_url": "https://www.douyin.com/video/123456789", "favorite": True, "group": "旅行", "author": "示例作者"},
         {"id": "example-gallery", "title": "示例图文与实况", "kind": "gallery", "details": "3 张图片 · 1 段实况", "assetCount": 4},
+        {"id": "trashed", "title": "回收站示例", "kind": "audio", "trashed": True},
     ], notify=changed)
     queuedCount = Property(int, lambda s: 0, notify=changed)
     queueStatus = Property(str, lambda s: "", notify=changed)
@@ -208,6 +223,59 @@ def main():
                     QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, center)
                     QTest.qWait(30)
                     check("library_clear_search_restores_items", library.property("resultCount") == 2 and not search.property("text"))
+                    def capture(name):
+                        QTest.qWait(90)
+                        file = name + ".png"
+                        check(name + "_captured", window.grabWindow().save(str(args.output / file)))
+                        report["screenshots"].append(file)
+
+                    def find_item(parent, name):
+                        if parent.objectName() == name:
+                            return parent
+                        for child in parent.childItems():
+                            found = find_item(child, name)
+                            if found is not None:
+                                return found
+
+                    menu = find_item(library, "libraryTools_example-video")
+                    center = menu.mapToScene(QPointF(menu.width()/2, menu.height()/2)).toPoint()
+                    QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, center)
+                    capture("work-tools")
+                    check("work_tools_visible", window.findChild(QObject, "workDialog").property("visible"))
+                    QTest.keyClick(window, Qt.Key_Escape)
+                    QTest.qWait(100)
+                    category = window.findChild(QQuickItem, "libraryFilter")
+                    category.setProperty("currentIndex", 1)
+                    check("favorite_filter", library.property("resultCount") == 1)
+                    category.setProperty("currentIndex", 8)
+                    check("trash_filter", library.property("resultCount") == 1)
+                    capture("work-trash")
+                    controller.set_page(0)
+                    window.setProperty("showOptions", True)
+                    controller.set_options({"quality": 1080, "fps": True, "subtitle": "vtt"})
+                    capture("options-video")
+                    controller._preview = {"title": "示例图文", "images": [
+                        {"index": 1, "url": "", "live": True}, {"index": 2, "url": "", "live": False}]}
+                    controller.set_options({"asset": "images"})
+                    QTest.qWait(50)
+                    photo = find_item(window.contentItem(), "choosePhoto1")
+                    center = photo.mapToScene(QPointF(photo.width()/2, photo.height()/2)).toPoint()
+                    QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, center)
+                    check("selected_photo", controller._options.get("indices") == "1")
+                    controller._preview = {}
+                    controller.set_page(1)
+                    controller.set_options({"audioFormat": "original"})
+                    capture("options-audio")
+                    controller.set_page(0)
+                    window.setProperty("showOptions", False)
+                    controller._tasks = [
+                        {"id": "task1", "title": "抖音 · https://v.douyin.com/SampleQA026/"},
+                        {"id": "task2", "title": "Bilibili · https://www.bilibili.com/video/BV1xx", "error": "无法连接站点，请检查网络后重试。"},
+                    ]
+                    controller.changed.emit()
+                    window.setProperty("showTasks", True)
+                    capture("queue-recovery")
+                    check("qml_warnings_empty", not errors)
                     report["passed"] = True
                 except Exception as error:
                     report["error"] = str(error)

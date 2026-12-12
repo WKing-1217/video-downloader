@@ -1,4 +1,5 @@
 """Verified media relocation. Originals are removed only after a durable switch."""
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -8,7 +9,7 @@ import stat
 import threading
 import uuid
 
-from media_library import gallery_assets, path_key
+from media_library import gallery_assets, path_key, validate_members
 from runtime_paths import APP_DIR, data_dir, read_settings, save_settings
 
 CHUNK = 1024 * 1024
@@ -138,6 +139,10 @@ class MediaMigration:
             if not owners:
                 cleanup_roots.add(source.parent)
             relative = source.relative_to(owner)
+            if row.get("recycled") and not owners and source.parent.parent.name == ".vd-recycle":
+                # A per-item move can take a file outside all scan roots. Keep
+                # its trash token through a later full library relocation.
+                relative = source.relative_to(source.parent.parent.parent)
             destination = self._unique(target / relative, reserved, sidecar=row["kind"] != "gallery")
             content = json.loads(row["metadata"])
             members = []
@@ -162,6 +167,13 @@ class MediaMigration:
                             "metadata": row["metadata"], "thumb": row["thumb"]})
             for old, new, receipt in members:
                 files.append({"old": str(old), "new": str(new), "receipt": receipt, "before": stamp(old)})
+            if row.get("recycled"):
+                with closing(self.store.connect()) as db:
+                    try:
+                        validate_members(db, row["id"], [old for old, _, _ in members])
+                    except (ValueError, OSError) as error:
+                        raise MigrationError("回收站文件已变化，未迁移原文件。") from error
+                records[-1]["recycle_members"] = [str(new) for _, new, _ in members]
         known = {path_key(item["old"]) for item in files}
         for root in roots:
             if root == target:
@@ -262,7 +274,8 @@ class MediaMigration:
             plain(entry["old"])
             if not new.is_relative_to(target) or new == target:
                 raise MigrationError("迁移记录的目录无效，未清理原文件。")
-            if not native(new).is_file() or digest(new) != entry["hash"]:
+            if (not native(new).is_file() or digest(new) != entry["hash"]
+                    or entry.get("copy_stamp") and stamp(new) != entry["copy_stamp"]):
                 raise MigrationError("新目录中的文件校验未通过，原文件保留。")
 
     def _finish(self, job, progress):

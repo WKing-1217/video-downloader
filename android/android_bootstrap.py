@@ -1,5 +1,7 @@
 """Run the shared, tested downloader inside the bundled Android Python."""
 import os
+import io
+import json
 from pathlib import Path
 import runpy
 import signal
@@ -58,5 +60,28 @@ media_export.publish_unique = publish_private
 # Android installs executable helpers as .so files in nativeLibraryDir. Supply
 # their actual paths rather than requiring programs named ffmpeg/ffprobe in PATH.
 FFmpegPostProcessor._determine_executables = lambda self: {"ffmpeg": tool("ffmpeg"), "ffprobe": tool("ffprobe")}
-sys.argv = [str(engine / "downloader.py"), *sys.argv[1:]]
-runpy.run_path(str(engine / "downloader.py"), run_name="__main__")
+if sys.argv[1:2] == ["--local-tools"]:
+    sys.argv = [str(engine / "media_tools.py"), *sys.argv[2:]]
+else:
+    if "--session-stdin" in sys.argv:
+        # Let the service match the canonical post and the export settings
+        # before transferring media. No account information goes into the key.
+        from platform_links import download_link, playlist_link, resolve_short_link
+        try:
+            playlist = playlist_link(sys.argv[1]) if "--inspect-post" in sys.argv else None
+            if playlist:
+                url, site, canonical = playlist
+            else:
+                url, site, canonical = download_link(resolve_short_link(sys.argv[1]))
+        except ValueError as error:
+            print(json.dumps({"event": "error", "message": str(error)}), flush=True)
+            raise SystemExit(1)
+        print(json.dumps({"event": "resolved", "platform": site.key, "source_url": canonical}), flush=True)
+        session = sys.stdin.read()
+        if not session:  # Existing verified catalogue record; no work to do.
+            raise SystemExit(0)
+        # downloader.py reconfigures stdin before decoding the JSON session.
+        sys.stdin = io.TextIOWrapper(io.BytesIO(session.encode("utf-8")), encoding="utf-8")
+        sys.argv[1] = url
+    sys.argv = [str(engine / "downloader.py"), *sys.argv[1:]]
+runpy.run_path(sys.argv[0], run_name="__main__")

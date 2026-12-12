@@ -13,7 +13,8 @@ from types import SimpleNamespace
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 from async_jobs import BackgroundPool
 from export_preferences import export_preferences
-from platform_links import PLATFORMS, download_link
+from platform_links import PLATFORMS, download_link, is_short_link, resolve_short_link
+from queue_store import MAX_TASKS, QueueJournal, equivalent_keys, export_key, extra_arguments, friendly_failure, gallery_intact
 from runtime_paths import APP_DIR, data_dir, read_settings, save_settings, worker_command
 
 
@@ -106,7 +107,7 @@ class AccountService(QObject):
         return self.web
 
     def open_login(self, platform_key, url=None):
-        self.ensure_web().open(platform_key, url if platform_key in {"douyin", "instagram", "youtube"} else None)
+        self.ensure_web().open(platform_key, url if platform_key not in {"bilibili", "x"} else None)
 
     def arguments(self, platform):
         if self.auto_login and self.source_id:
@@ -149,6 +150,9 @@ class DownloadTask:
     result: dict | None = None
     error: str = ""
     cancelled: bool = False
+    force: bool = False
+    resolved: bool = False
+    problem: str = ""
 
 
 class DownloadManager(QObject):
@@ -165,19 +169,95 @@ class DownloadManager(QObject):
         self.store, self.accounts, self.output = store, accounts, Path(output)
         self.command_factory = command_factory
         self.queue = deque()
-        self.active = None
+        self.history = deque(maxlen=MAX_TASKS)
+        self.running = {}
+        self.resolving = {}
+        self.saving = {}
         self.last = None
-        self.process = None
+        self.journal = QueueJournal()
+        self.batching = False
+        self.restoring = False
+        self.workers = self._limit(read_settings().get("max_parallel", 1))
+        self.lookup_jobs = BackgroundPool(self, 2)
         self.closing = False
         self.output_locked = False
         self.catalogue_jobs = BackgroundPool(self, 1)
         self.pending_keys = set()
 
+    @property
+    def active(self):
+        return next((t for t, _ in self.running.values()), next(iter(self.resolving.values()), None))
+
+    @property
+    def process(self):
+        return next((p for _, p in self.running.values()), None)
+
+    @staticmethod
+    def _limit(value):
+        return value if type(value) is int and 1 <= value <= 4 else 1
+
+    def set_limit(self, value):
+        self.workers = self._limit(value)
+        save_settings(max_parallel=self.workers)
+        QTimer.singleShot(0, self._next)
+
+    def tasks(self):
+        return [*(t for t, _ in self.running.values()), *self.resolving.values(), *self.saving.values(),
+                *self.queue, *reversed(self.history)]
+
     def busy(self):
-        return bool(self.active or self.queue or self.catalogue_jobs.active)
+        return bool(self.active or any(t.state == "queued" for t in self.queue)
+                    or self.catalogue_jobs.active or self.lookup_jobs.active)
+
+    def _changed(self):
+        if not self.restoring:
+            try:
+                self.journal.write(self.tasks())
+            except OSError:
+                self.log.emit("无法保存任务进度，下次启动可能无法恢复。")
+            self.queue_changed.emit()
+
+    def restore(self):
+        """Validate the saved entries again. A new session never starts transfers on its own."""
+        self.restoring = True
+        try:
+            records = self.journal.read()
+            for row in records:
+                args = dict(force=row.get("force") is True, options=row["options"])
+                try:
+                    if row.get("local") is True:
+                        task = self.extract_audio(row["url"], **args)
+                    else:
+                        task = self.submit(row["url"], mode=row["mode"], **args)
+                except (ValueError, TypeError, OSError):
+                    continue
+                if task:
+                    task.state, task.message = "paused", "上次未完成，点击继续。"
+                    task.title = task.platform.label + " · 等待恢复"
+        except (OSError, ValueError):
+            self.log.emit("未完成的任务记录无法读取。")
+        finally:
+            self.restoring = False
+        self.queue_changed.emit()
+        return len(self.queue)
+
+    def submit_batch(self, links, *, mode, options):
+        accepted = []
+        self.batching = True
+        try:
+            for link in links:
+                task = self.submit(link, mode=mode, options=options)
+                if task:
+                    accepted.append(task)
+        finally:
+            self.batching = False
+            if accepted:
+                self._changed()
+                QTimer.singleShot(0, self._next)
+        return accepted
 
     def submit(self, text, *, force=False, mode="video", options=None):
-        if self.output_locked:
+        if self.output_locked and not self.restoring:
             self.rejected.emit("正在迁移视频，完成后即可下载。")
             return None
         try:
@@ -190,14 +270,14 @@ class DownloadManager(QObject):
             return None
         settings = export_preferences(options)
         if mode == "audio":
-            key += f"|audio:{settings['audio_bitrate']}"
-        elif settings["video_format"] != "mp4" or settings["image_format"] != "png" or settings["audio_bitrate"] != 192:
-            key += f"|video:{settings['video_format']}:{settings['image_format']}:{settings['audio_bitrate']}"
+            for option in ("quality", "high_fps", "asset_kind", "subtitle", "subtitle_lang", "gallery_indices"):
+                settings.pop(option, None)
+        key = export_key(key, mode, settings)
         task = DownloadTask(url, platform, key, self.output, mode=mode, options=settings)
         return self._enqueue(task, force=force)
 
     def extract_audio(self, path, *, force=False, options=None):
-        if self.output_locked:
+        if self.output_locked and not self.restoring:
             self.rejected.emit("正在迁移作品，完成后即可提取 MP3。")
             return None
         source = Path(path).resolve()
@@ -209,6 +289,7 @@ class DownloadManager(QObject):
             self.rejected.emit(str(error))
             return None
         settings = export_preferences(options)
+        settings = {k: v for k, v in settings.items() if k in {"video_format", "audio_bitrate", "image_format"}}
         identity = f"{source}|{stat.st_size}|{stat.st_mtime_ns}"
         key = "local:" + hashlib.sha256(identity.encode()).hexdigest() + f"|audio:{settings['audio_bitrate']}"
         task = DownloadTask(str(source), SimpleNamespace(key="local", label="本地视频"), key, self.output,
@@ -219,45 +300,128 @@ class DownloadManager(QObject):
     def _enqueue(self, task, *, force=False):
         if self.closing:
             return None
+        if len(self.pending_keys) >= MAX_TASKS:
+            self.rejected.emit(f"待处理任务已达 {MAX_TASKS} 项，请稍后添加。")
+            return None
+        task.force = force
         key = task.key
-        if key in self.pending_keys:
+        if not self.pending_keys.isdisjoint(equivalent_keys(key)):
             self.rejected.emit("这条链接已在任务中，不会重复创建下载。")
             return None
         if not force:
-            existing = self.store.find_source(key)
-            if existing and self._compatible_export(existing, task):
-                self.duplicate.emit(existing)
+            existing = self._existing_export(key, task)
+            if existing:
+                if not self.restoring:
+                    self.duplicate.emit(existing)
                 return None
         self.pending_keys.add(key)
         self.queue.append(task)
-        self.queue_changed.emit()
-        QTimer.singleShot(0, self._next)
+        aliases = set(equivalent_keys(task.key))
+        self.history = deque((t for t in self.history if t.key not in aliases or t.state == "done"), maxlen=MAX_TASKS)
+        if not self.restoring and not self.batching:
+            self._changed()
+            QTimer.singleShot(0, self._next)
         return task
+
+    def _existing_export(self, key, task):
+        for alias in equivalent_keys(key):
+            existing = self.store.find_source(alias)
+            if existing and self._compatible_export(existing, task):
+                return existing
+        return None
 
     @staticmethod
     def _compatible_export(item, task):
-        if task.mode == "audio":
-            return Path(item.get("path", "")).suffix.lower() == ".mp3"
+        if task.mode == "audio" or task.options.get("asset_kind") == "music":
+            extension = Path(item.get("path", "")).suffix.lower()
+            fmt = task.options.get("audio_format", "mp3")
+            return extension in {"mp3": {".mp3"}, "flac": {".flac"}, "aac": {".m4a", ".aac"},
+                                  "original": {".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav", ".flac", ".webm", ".mka"}}[fmt]
+        if task.options.get("asset_kind") == "cover":
+            return item.get("kind") == "image"
         if item.get("kind") == "gallery":
             try:
                 metadata = json.loads(item.get("metadata") or "{}")
             except (ValueError, TypeError):
                 return False
+            if not isinstance(metadata, dict) or not gallery_intact(item.get("path"), metadata):
+                return False
             if metadata.get("image_format") != task.options["image_format"] or metadata.get("video_format") != task.options["video_format"]:
                 return False
+            if task.options.get("audio_format", "mp3") != "mp3":
+                return True
             music = [asset for asset in metadata.get("assets", []) if asset.get("kind") == "music"]
             return all(asset.get("audio_bitrate") == task.options["audio_bitrate"] * 1000 for asset in music)
+        if task.options.get("subtitle", "off") != "off":
+            try:
+                metadata = json.loads(item.get("metadata") or "{}")
+                path = Path(metadata["subtitle_path"])
+                if not path.is_file() or path.stat().st_size == 0:
+                    return False
+            except (KeyError, TypeError, ValueError, OSError):
+                return False
         return Path(item.get("path", "")).suffix.lower() == "." + task.options["video_format"]
 
+    @staticmethod
+    def _resource(task):
+        # A worker's resume cache is shared by all export formats of the same source.
+        return min(equivalent_keys(task.key.partition("|")[0]))
+
     def _next(self):
-        if self.active or self.closing or not self.queue:
-            if not self.busy():
-                self.idle.emit()
+        if self.closing or self.output_locked:
             return
-        task = self.active = self.queue.popleft()
+        resources = {self._resource(t) for t, _ in self.running.values()}
+        for task in list(self.queue):
+            if len(self.running) + len(self.resolving) >= self.workers:
+                break
+            if task.state != "queued" or self._resource(task) in resources:
+                continue
+            self.queue.remove(task)
+            if not task.local_path and not task.resolved and is_short_link(task.url):
+                task.state, task.message = "resolving", "正在展开分享链接…"
+                self.resolving[task.id] = task
+                self.lookup_jobs.submit(lambda t=task: resolve_short_link(t.url),
+                                        lambda url, t=task: self._resolved(t, url),
+                                        lambda error, t=task: self._resolved(t, None))
+                self.changed.emit(task)
+                self._changed()
+            else:
+                resources.add(self._resource(task))
+                self._start(task)
+        if not self.busy():
+            self.idle.emit()
+
+    def _resolved(self, task, url):
+        if self.resolving.pop(task.id, None) is not task:
+            return
+        task.resolved = True
+        if url:
+            url, platform, key = download_link(url)
+            key = export_key(key, task.mode, task.options)
+            self.pending_keys.discard(task.key)
+            if (not self.pending_keys.isdisjoint(equivalent_keys(key))
+                    or (not task.force and self._existing_export(key, task))):
+                task.state, task.message = "skipped", "同一作品已保存或正在下载，已跳过。"
+                task.title = platform.label + " · 重复作品"
+                self.history.append(task)
+                self.changed.emit(task)
+                self._changed()
+                QTimer.singleShot(0, self._next)
+                return
+            task.key, task.url, task.platform = key, url, platform
+            self.pending_keys.add(key)
+        # The native extractor may succeed even if the anonymous redirect failed.
+        task.state = "queued"
+        self.queue.appendleft(task)
+        self._changed()
+        QTimer.singleShot(0, self._next)
+
+    def _start(self, task):
         self.last = task
+        task.output = self.output
         task.state, task.message = "running", "正在提取 MP3…" if task.local_path else "正在连接 " + task.platform.label
-        process = self.process = QProcess(self)
+        process = QProcess(self)
+        self.running[task.id] = task, process
         process._buffer, process._stderr = b"", b""
         process.setWorkingDirectory(str(APP_DIR))
         environment = QProcessEnvironment.systemEnvironment()
@@ -278,10 +442,11 @@ class DownloadManager(QObject):
         arguments += ["--mode", task.mode, "--video-format", task.options.get("video_format", "mp4"),
                       "--image-format", task.options.get("image_format", "png"),
                       "--audio-bitrate", str(task.options.get("audio_bitrate", 192))]
+        arguments.extend(extra_arguments(task.options))
         executable, args = self.command_factory(arguments)
         process.start(executable, args)
         self.changed.emit(task)
-        self.queue_changed.emit()
+        self._changed()
 
     def _read(self, process, task):
         process._buffer += bytes(process.readAllStandardOutput())
@@ -329,58 +494,125 @@ class DownloadManager(QObject):
         self.changed.emit(task)
 
     def _process_error(self, process, task, error):
-        if error == QProcess.FailedToStart and self.process is process:
+        if error == QProcess.FailedToStart and task.id in self.running:
             task.error = "下载服务未能启动，请重新安装视频下载器。"
             self._finished(process, task, -1)
 
     def _finished(self, process, task, code):
-        if self.process is not process:
+        if task.id not in self.running or self.running[task.id][1] is not process:
             return
         self._read(process, task)
         self._errors(process)
         if process._buffer.strip():
             self._consume(process._buffer, task)
-        self.process, self.active = None, None
+        self.running.pop(task.id)
         process.deleteLater()
-        if task.cancelled:
-            task.state, task.message = "cancelled", "已取消下载，可重试续传。"
-        elif code == 0 and task.result and Path(task.result["path"]).exists():
+        if task.result and Path(task.result["path"]).exists() and (code == 0 or task.state in {"pausing", "cancelling"}):
+            task.cancelled = False
             task.state = "saving"
+            self.saving[task.id] = task
             result = {**task.result, "source_key": task.key}
             self.catalogue_jobs.submit(lambda: self.store.upsert(result["path"], result, source_key=task.key, completed=True),
                                        lambda identifier: self._saved(task, identifier), lambda error: self._save_error(task, error))
+        elif task.state == "pausing" and not task.cancelled:
+            task.state, task.message = "paused", "已暂停，继续时将复用可用缓存。"
+            self.queue.appendleft(task)
         else:
-            task.state = "failed"
-            task.message = task.error or "下载未完成，请重试；需要登录时可在右上角设置中处理。"
-        if task.state != "saving":
+            if task.cancelled:
+                task.state, task.message = "cancelled", "已取消下载。"
+            else:
+                task.state = "failed"
+                task.problem, task.message = friendly_failure(task.error)
+                if task.title == "正在解析作品":
+                    task.title = task.platform.label + " · 解析未完成"
             self.pending_keys.discard(task.key)
+            self.history.append(task)
         self.changed.emit(task)
-        self.queue_changed.emit()
+        self._changed()
         QTimer.singleShot(0, self._next)
 
     def _saved(self, task, identifier):
+        self.saving.pop(task.id, None)
+        self.history.append(task)
         self.pending_keys.discard(task.key)
-        task.state, task.message = "done", "MP3 已保存，可前往我的视频查看。" if task.mode == "audio" else "下载完成，可前往我的视频查看。"
+        task.state, task.message = "done", "音频已保存，可前往我的视频查看。" if task.mode == "audio" else "下载完成，可前往我的视频查看。"
         if task.result.get("platform") == "instagram" and task.result.get("kind") == "video" and not task.result.get("audio_codec"):
             task.message = "已保存视频；Instagram 当前提供的媒体不含音轨。"
         task.result["library_id"] = identifier
         self.changed.emit(task)
         self.completed.emit(task.result)
+        self._changed()
 
     def _save_error(self, task, error):
+        self.saving.pop(task.id, None)
+        self.history.append(task)
         self.pending_keys.discard(task.key)
         task.state, task.message = "done", "文件已完整保存，但入库失败；请打开保存文件夹或刷新视频库。"
         self.log.emit("视频库：" + error)
         self.changed.emit(task)
         self.completed.emit(task.result)
+        self._changed()
+
+    def reorder(self, task, direction):
+        if task not in self.queue:
+            return
+        i = self.queue.index(task)
+        new = max(0, min(len(self.queue) - 1, i + direction))
+        self.queue.remove(task)
+        self.queue.insert(new, task)
+        self._changed()
+
+    def resume(self, task):
+        if self.output_locked:
+            self.rejected.emit("请在目录迁移完成后继续。")
+            return
+        if not self.closing and task in self.queue and task.state == "paused":
+            task.state, task.message = "queued", "等待继续"
+            task.resolved = False
+            task.updated = time.monotonic()
+            self.changed.emit(task)
+            self._changed()
+            QTimer.singleShot(0, self._next)
+
+    def retry(self, task):
+        if task.local_path:
+            return self.extract_audio(task.local_path, force=True, options=task.options)
+        return self.submit(task.url, force=True, mode=task.mode, options=task.options)
+
+    def dismiss(self, task):
+        if task in self.history:
+            self.history.remove(task)
+            self._changed()
 
     def cancel_current(self):
-        task, process = self.active, self.process
-        if not task or not process:
+        if self.active:
+            self.interrupt(self.active)
+
+    def interrupt(self, task, *, pause=False):
+        if task.id in self.resolving or task in self.queue:
+            if task.id in self.resolving:
+                self.resolving.pop(task.id)
+                self.queue.appendleft(task)
+            if pause:
+                task.state, task.message = "paused", "已暂停。"
+            else:
+                self.queue.remove(task)
+                self.pending_keys.discard(task.key)
+                task.cancelled = True
+                task.state, task.message = "cancelled", "已移出队列。"
+                self.history.append(task)
+            self.changed.emit(task)
+            self._changed()
+            QTimer.singleShot(0, self._next)
             return
-        task.cancelled = True
-        task.message = "正在取消下载…"
+        if task.id not in self.running or task.cancelled or task.state == "pausing" or task.result:
+            return
+        process = self.running[task.id][1]
+        task.cancelled = not pause
+        task.state = "pausing" if pause else "cancelling"
+        task.message = "正在暂停…" if pause else "正在取消…"
         self.changed.emit(task)
+        self._changed()
         pid = int(process.processId())
         if os.name == "nt" and pid:
             try:
@@ -391,7 +623,7 @@ class DownloadManager(QObject):
                 process.kill()
         else:
             process.kill()
-        QTimer.singleShot(2000, lambda: process.state() != QProcess.NotRunning and process.kill() if self.process is process else None)
+        QTimer.singleShot(2000, lambda: process.state() != QProcess.NotRunning and process.kill() if task.id in self.running else None)
 
     def clear_queue(self, mode=None):
         kept = deque()
@@ -403,9 +635,12 @@ class DownloadManager(QObject):
             else:
                 kept.append(task)
         self.queue = kept
-        self.queue_changed.emit()
+        self._changed()
 
     def shutdown(self):
         self.closing = True
-        self.clear_queue()
-        self.cancel_current()
+        for task in list(self.resolving.values()):
+            self.interrupt(task, pause=True)
+        for task, _process in list(self.running.values()):
+            self.interrupt(task, pause=True)
+        self._changed()

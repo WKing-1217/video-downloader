@@ -7,28 +7,36 @@ import json
 import hashlib
 import math
 from pathlib import Path
+import re
 import sys
-from urllib.parse import urlparse
 
 import yt_dlp
 from browser_accounts import cookie_summary, scan_accounts, select_account, session_cookie_jar
-from platform_links import PLATFORMS, normalize_url, resolve_link, download_link
+from platform_links import PLATFORMS, normalize_url, download_link, is_short_link, resolve_short_link, playlist_link
+from platform_adapters import InstagramIE, PLAYLIST_LIMIT, youtube_playlist_preview
 from network_settings import windows_system_proxy
 from parallel_http import AcceleratedYoutubeDL
 from bilibili_adapter import BiliBiliIE
 from douyin_adapter import DouyinIE, prefer_playback_formats
-from douyin_gallery import download_gallery, gallery_proxies
+from douyin_gallery import AssetRefreshNeeded, download_gallery, refreshed_gallery
+from download_options import (ASSET_KINDS, QUALITIES, bilibili_parts, download_cover, image_indices,
+                              limit_resolution, preview_data, selector)
+from subtitle_export import SUBTITLE_FORMATS, publish_subtitle, read_subtitle
 from runtime_paths import configure_tools, output_dir, tool, js_runtime_options
-from media_export import (AUDIO_BITRATES, IMAGE_FORMATS, VIDEO_FORMATS, extract_audio,
+from media_export import (AUDIO_BITRATES, AUDIO_FORMATS, EXPORT_IMAGE_FORMATS, VIDEO_FORMATS, extract_audio,
                           export_video, probe_media, require_tools, validate_options,
                           verify_audio, verify_video)
 
 ROOT = Path(__file__).resolve().parent
 configure_tools()
 OUTPUT = output_dir()
+OPTIONAL_DURATION_SITES = {"instagram", "xiaohongshu", "weibo", "ixigua", "tiktok", "pinterest"}
 
 
 def emit(event: str, **data):
+    if event in {"log", "error"} and "message" in data:
+        # Signed share/CDN queries are needed for a transfer, never for diagnostics.
+        data["message"] = re.sub(r'(https?://[^\s?#]+)[?#][^\s]+', r'\1', str(data["message"]))
     print(json.dumps({"event": event, **data}, ensure_ascii=False), flush=True)
 
 
@@ -103,18 +111,45 @@ def quarantine_incomplete(info, ydl, expected, directory=None, *, kind="video", 
 
 def download(url: str, cookie_file: str | None = None, *, auto_cookies=True, browser_source=None,
              session_cookies=None, user_agent=None, mode="video", video_format="mp4", image_format="png",
-             audio_bitrate=192) -> dict:
-    validate_options(mode, video_format, image_format, audio_bitrate)
-    url, platform, source_key = download_link(url)
+             audio_bitrate=192, quality=0, high_fps=False, audio_format="mp3", asset_kind="all",
+             gallery_indices="", inspect_post=False, subtitle="off", subtitle_lang="auto") -> dict:
+    validate_options(mode, video_format, image_format, audio_bitrate, audio_format)
+    if asset_kind not in ASSET_KINDS or subtitle not in SUBTITLE_FORMATS:
+        raise ValueError("请选择支持的下载内容和字幕格式。")
+    if inspect_post:
+        mode, asset_kind, gallery_indices = "video", "all", ""
+    if mode == "audio" and asset_kind not in ("all", "music"):
+        raise ValueError("提取音频时请选择完整音轨或配乐。")
+    if asset_kind == "music":
+        mode = "audio"
+    indices = image_indices(gallery_indices)
+    if mode == "audio" and indices:
+        raise ValueError("提取音频时请取消图片序号。")
+    playlist = playlist_link(url) if inspect_post else None
+    url, platform, source_key = playlist or download_link(url)
+    if playlist:
+        # Only list what YouTube exposes to a signed-out visitor. No account
+        # scan, browser snapshot or saved session participates in this preview.
+        cookie_file, auto_cookies, session_cookies, user_agent = None, False, None, None
     emit("platform", platform=platform.key, label=platform.label)
-    require_tools()
+    if not inspect_post:
+        require_tools()
+    if is_short_link(url):
+        emit("stage", message=f"正在展开{platform.label}分享短链接…")
+        url, platform, source_key = download_link(resolve_short_link(url))
     if cookie_file and not Path(cookie_file).is_file():
         raise ValueError("选择的 Cookie 文件不存在。")
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    temporary = OUTPUT / ".downloads" / hashlib.sha256((source_key + "|" + mode).encode()).hexdigest()[:20]
-    temporary.mkdir(parents=True, exist_ok=True)
+    # Existing interrupted default transfers keep their paths. Different
+    # export settings can be queued concurrently without sharing worker inputs.
+    selection = (video_format, image_format, audio_bitrate, quality, high_fps, audio_format,
+                 asset_kind, indices, subtitle, subtitle_lang)
+    defaults = ("mp4", "png", 192, 0, False, "mp3", "all", (), "off", "auto")
+    cache_key = source_key + "|" + mode + ("" if selection == defaults else json.dumps(selection))
+    temporary = OUTPUT / ".downloads" / hashlib.sha256(cache_key.encode()).hexdigest()[:20]
     final_paths = []
     last_progress = [0.0]
+    selection_format, sort = selector(mode, quality, high_fps)
+    audio_name = "原始音轨" if audio_format == "original" else audio_format.upper()
 
     def progress(data):
         import time
@@ -125,7 +160,7 @@ def download(url: str, cookie_file: str | None = None, *, auto_cookies=True, bro
                  total=data.get("total_bytes") or data.get("total_bytes_estimate"),
                  speed=data.get("speed"), eta=data.get("eta"), filename=Path(data.get("filename", "")).name)
         elif data["status"] == "finished":
-            emit("stage", message="音轨下载完成，正在提取 MP3…" if mode == "audio" else "分轨下载完成，正在合并与校验…")
+            emit("stage", message=f"音轨下载完成，正在提取 {audio_name}…" if mode == "audio" else "分轨下载完成，正在合并与校验…")
 
     def postprocess(data):
         if data["status"] == "started":
@@ -136,8 +171,7 @@ def download(url: str, cookie_file: str | None = None, *, auto_cookies=True, bro
                 final_paths.append(path)
 
     options = {
-        "format": "bestaudio/best" if mode == "audio" else "bestvideo+bestaudio/best",
-        "format_sort": ["res", "fps", "hdr:12", "vcodec", "channels", "acodec", "abr", "vbr"],
+        "format": selection_format, "format_sort": sort, "format_sort_force": bool(high_fps or quality),
         "outtmpl": "%(title).100B [%(id)s] [%(format_id)s].%(ext)s",
         "paths": {"home": str(temporary), "temp": str(temporary)},
         "merge_output_format": "mp4/mkv",
@@ -147,8 +181,14 @@ def download(url: str, cookie_file: str | None = None, *, auto_cookies=True, bro
         "socket_timeout": 30, "quiet": True, "no_warnings": False,
         "logger": Logger(), "progress_hooks": [progress], "postprocessor_hooks": [postprocess],
         "writeinfojson": False, "writethumbnail": False,
+        "writesubtitles": subtitle != "off" or inspect_post,
+        "writeautomaticsub": subtitle != "off" or inspect_post,
+        "ignore_no_formats_error": inspect_post or asset_kind == "cover",
     }
-    if platform.key == "youtube":
+    if playlist:
+        options.update(noplaylist=False, extract_flat=True, playlist_items=f"1:{PLAYLIST_LIMIT}",
+                       writesubtitles=False, writeautomaticsub=False)
+    elif platform.key == "youtube":
         options["js_runtimes"] = js_runtime_options()
         if not options["js_runtimes"]:
             raise ValueError("缺少 YouTube 解析运行环境，请安装包含完整组件的新版软件。")
@@ -184,32 +224,45 @@ def download(url: str, cookie_file: str | None = None, *, auto_cookies=True, bro
     elif web_jar and not cookie_file:
         jar = web_jar
         emit("login_source", message="正在使用程序内的网页访问状态")
-    emit("stage", message=f"正在解析 {platform.label}，自动选择最高可用音质…" if mode == "audio" else
-         f"正在解析 {platform.label}，自动选择最高可用画质和音质…")
+    if inspect_post:
+        emit("stage", message="正在读取公开播放列表…" if playlist else f"正在预览 {platform.label} 作品…")
+    else:
+        emit("stage", message=f"正在解析 {platform.label}，自动选择最高可用音质…" if mode == "audio" else
+             f"正在解析 {platform.label}，自动选择最高可用画质和音质…")
     with AcceleratedYoutubeDL(options) as ydl:
+        if quality and mode == "video" and not inspect_post and asset_kind in ("all", "video"):
+            limit_resolution(ydl, quality)
         if platform.key == "bilibili":
             ydl.add_info_extractor(BiliBiliIE())
+        if platform.key == "instagram":
+            ydl.add_info_extractor(InstagramIE())
         if platform.key == "douyin":
-            ydl.add_info_extractor(DouyinIE())
+            extractor = DouyinIE()
+            extractor.metadata_only = inspect_post or asset_kind == "cover"
+            if not inspect_post:
+                extractor.asset_kind = "music" if mode == "audio" else asset_kind
+                extractor.gallery_indices = indices
+            ydl.add_info_extractor(extractor)
         if jar is not None:
             for cookie in jar:
                 ydl.cookiejar.set_cookie(cookie)
         try:
-            if platform.key == "douyin" and urlparse(url).hostname == "v.douyin.com":
-                emit("stage", message="正在展开抖音分享短链接…")
-                try:
-                    # Domestic share redirects use the same route as Douyin's
-                    # photo endpoints; explicit proxy preferences still win.
-                    with ydl.urlopen(yt_dlp.networking.Request(url, proxies=gallery_proxies())) as response:
-                        url, _ = resolve_link(response.url)
-                except Exception as exc:
-                    raise ValueError("抖音分享短链接未能展开，请点「网页登录」打开链接、完成验证后重试，或粘贴完整视频网址。") from exc
-            info = ydl.extract_info(url, download=False, process=platform.key != "douyin")
-            if info and platform.key == "douyin" and not info.get("_douyin_gallery"):
-                prefer_playback_formats(info)
+            raw = platform.key in ("douyin", "instagram")
+            info = ydl.extract_info(url, download=False, process=not raw)
+            if playlist:
+                preview = youtube_playlist_preview(info, source_key)
+                emit("preview", **preview)
+                return preview
+            if info and raw and "_douyin_gallery" not in info and "_gallery_assets" not in info:
+                if platform.key == "douyin":
+                    prefer_playback_formats(info)
                 info = ydl.process_ie_result(info, download=False)
         except yt_dlp.utils.DownloadError as exc:
             message = str(exc).lower()
+            if playlist:
+                raise ValueError("无法预览 YouTube 播放列表，请确认列表对外公开、网络可用，或粘贴单条视频链接。") from exc
+            if quality and "requested format is not available" in message:
+                raise ValueError(f"没有可确认的 {quality}p 及以下画质，请选择自动或提高画质上限。") from exc
             if platform.key == "bilibili" and any(status in message for status in
                                                    ("http error 412", "http 412", "status code 412")):
                 raise ValueError("Bilibili 暂时拒绝访问（HTTP 412）。请稍后重试，或点「网页登录」打开该视频、完成验证后再试。") from exc
@@ -224,47 +277,90 @@ def download(url: str, cookie_file: str | None = None, *, auto_cookies=True, bro
                 access_error = instagram_access_error(message)
                 if access_error:
                     raise ValueError(access_error) from exc
-            if platform.key in {"instagram", "youtube"}:
+            if platform.key in OPTIONAL_DURATION_SITES | {"youtube"}:
+                if "no video formats" in message or "no formats found" in message:
+                    raise ValueError(f"{platform.label} 未返回可下载的视频，请确认这是一条可访问的视频作品。") from exc
                 if any(word in message for word in ("login", "log in", "sign in", "authenticate", "private", "cookies")):
                     raise ValueError(f"{platform.label} 要求登录或验证，请通过「网页登录」完成后重试。") from exc
                 if any(word in message for word in ("timed out", "timeout", "connect", "network")):
                     raise ValueError(f"连接 {platform.label} 失败，请确认系统代理和网络能够打开该链接后重试。") from exc
             raise
-        if info and info.get("_douyin_gallery") and platform.key == "douyin":
-            return download_gallery(info, ydl, OUTPUT, emit, probe_media, mode=mode,
-                                    video_format=video_format, image_format=image_format, audio_bitrate=audio_bitrate,
-                                    source_key=source_key)
         if info and info.get("_type") in {"playlist", "multi_video"} and platform.key == "x":
             entries = [entry for entry in info.get("entries", []) if entry]
             if entries:
                 info = entries[0]
                 emit("log", message="这条帖子包含多个视频，当前下载第一个；可粘贴带 /video/2 等序号的链接选择其他视频。")
-        if not info or info.get("_type") in {"playlist", "multi_video"}:
+        gallery = bool(info and (("_douyin_gallery" in info and platform.key == "douyin")
+                                or ("_gallery_assets" in info and platform.key == "instagram")))
+        if not info or (not gallery and info.get("_type") in {"playlist", "multi_video"}):
             raise ValueError("请提供单个视频链接。")
+        identity = {"platform": platform.key, "id": str(info.get("id") or ""),
+                    "author": info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
+                    "source_url": source_key, "timestamp": info.get("timestamp")}
+        if inspect_post:
+            preview = preview_data(info, identity)
+            if platform.key == "bilibili":
+                preview["parts"] = bilibili_parts(ydl, source_key)
+            emit("preview", **preview)
+            return preview
+        if subtitle != "off" and (gallery or asset_kind == "cover"):
+            raise ValueError("图文和封面不提供字幕，请关闭字幕导出。")
+        if gallery:
+            def export_album(album):
+                return download_gallery(album, ydl, OUTPUT, emit, probe_media, mode=mode, identity=identity,
+                                        video_format=video_format, image_format=image_format, audio_bitrate=audio_bitrate,
+                                        source_key=source_key, asset_kind=asset_kind, gallery_indices=indices,
+                                        audio_format=audio_format)
+
+            try:
+                return export_album(info)
+            except AssetRefreshNeeded:
+                if platform.key != "douyin":
+                    raise
+            emit("stage", message="素材暂未取到，正在刷新抖音作品信息并重试一次…")
+            fresh = ydl.extract_info(url, download=False, process=False)
+            return export_album(refreshed_gallery(info, fresh))
+        if indices or asset_kind in ("images", "live"):
+            raise ValueError("所选作品不包含可单独保存的图文图片或实况。")
+        if asset_kind == "cover":
+            emit("metadata", **identity, title=info.get("title"), content_type="image")
+            OUTPUT.mkdir(parents=True, exist_ok=True)
+            result = download_cover(info, ydl, OUTPUT, image_format)
+            result.update(identity, title=info.get("title"), source_key=source_key, content_type="image")
+            emit("complete", **result)
+            return result
+        if subtitle != "off":
+            emit("stage", message="正在读取平台字幕…")
+            subtitle_lang, subtitle_text = read_subtitle(ydl, info, subtitle, subtitle_lang)
+            # We publish a single chosen track next to the verified export.
+            # yt-dlp must not also write its default track to the worker cache.
+            if hasattr(ydl, "params"):
+                ydl.params.update(writesubtitles=False, writeautomaticsub=False)
         expected = float(info.get("duration") or 0)
-        # Instagram's public page can provide complete media but omit duration.
+        # Some public pages can provide complete media but omit duration.
         # Keep transport completion and full decoding mandatory; derive the
         # export reference from the downloaded source instead of rejecting it.
-        unknown_duration = platform.key == "instagram" and expected == 0
+        unknown_duration = platform.key in OPTIONAL_DURATION_SITES and expected == 0
         if not math.isfinite(expected) or expected < 0 or (not expected and not unknown_duration):
             raise ValueError("无法获取完整时长，请检查视频链接或重新扫描浏览器登录状态。")
         if info.get("is_live"):
             raise ValueError("当前仅支持已经发布的完整视频，暂不支持直播。")
-        silent_instagram = (platform.key == "instagram" and info.get("acodec") == "none"
-                            and not any(f.get("acodec") not in (None, "none") for f in info.get("formats", [])))
-        if silent_instagram:
+        silent = (platform.key in OPTIONAL_DURATION_SITES and info.get("acodec") == "none"
+                  and not any(f.get("acodec") not in (None, "none") for f in info.get("formats", [])))
+        if silent:
             if mode == "audio":
-                raise ValueError("Instagram 当前提供的视频流没有音轨，无法提取 MP3。可尝试登录后重试。")
-            emit("log", message="Instagram 当前提供的视频流没有音轨，将保存无声视频；可尝试登录后重新下载。")
+                raise ValueError(f"{platform.label} 当前提供的视频流没有音轨，无法提取 {audio_name}。可尝试登录后重试。")
+            emit("log", message=f"{platform.label} 当前提供的视频流没有音轨，将保存无声视频。")
+        temporary.mkdir(parents=True, exist_ok=True)
         if not unknown_duration:
-            quarantine_incomplete(info, ydl, expected, kind=mode, require_audio=not silent_instagram)
+            quarantine_incomplete(info, ydl, expected, kind=mode, require_audio=not silent)
         else:
             # Unknown-length sources must be freshly transferred, never reused
             # from an interrupted attempt merely because a filename exists.
             for candidate in media_candidates(ydl.prepare_filename(info)):
                 if candidate.is_file():
                     preserve_incomplete(candidate)
-        emit("metadata", title=info.get("title"), duration=expected,
+        emit("metadata", **identity, title=info.get("title"), duration=expected,
              height=info.get("height"), formats=[{
                  "id": f.get("format_id"), "height": f.get("height"), "abr": f.get("abr"),
                  "vcodec": f.get("vcodec"), "acodec": f.get("acodec")
@@ -293,25 +389,28 @@ def download(url: str, cookie_file: str | None = None, *, auto_cookies=True, bro
         if not math.isfinite(expected) or expected <= 0:
             raise ValueError("已下载的媒体没有有效时长，请重试。")
         duration_source = "downloaded_media"
-    emit("stage", message="正在提取并校验 MP3…" if mode == "audio" else "正在导出并校验视频…")
+    emit("stage", message=f"正在提取并校验 {audio_name}…" if mode == "audio" else "正在导出并校验视频…")
     try:
         if mode == "audio":
             verify_audio(path, expected)
-            result = extract_audio(path, OUTPUT, bitrate=audio_bitrate,
+            result = extract_audio(path, OUTPUT, bitrate=audio_bitrate, audio_format=audio_format,
                                    progress=lambda message: emit("stage", message=message))
             result.pop("source_path", None)
         else:
             result = export_video(path, OUTPUT, video_format=video_format, expected=expected,
-                                  require_audio=not silent_instagram,
+                                  require_audio=not silent,
                                   progress=lambda message: emit("stage", message=message))
     except ValueError:
         # Packet corruption can pass ffprobe but fail decoding; do not reuse
         # these worker-owned bytes forever on every retry.
         preserve_incomplete(path)
         raise
-    result.update(title=info.get("title"), expected_duration=expected, duration_source=duration_source,
-                  platform=platform.key, source_key=source_key, selected_formats=[f.get("format_id") for f in info.get("requested_formats", [])]
+    result.update(identity, title=info.get("title"), expected_duration=expected, duration_source=duration_source,
+                  source_key=source_key, selected_formats=[f.get("format_id") for f in info.get("requested_formats", [])]
                   or [info.get("format_id")])
+    if subtitle != "off":
+        result.update(subtitle_path=publish_subtitle(result["path"], subtitle, subtitle_text),
+                      subtitle_lang=subtitle_lang)
     try:
         path.unlink(missing_ok=True)  # Only the worker-owned downloaded input is removed.
     except OSError:
@@ -327,7 +426,7 @@ def download(url: str, cookie_file: str | None = None, *, auto_cookies=True, bro
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stdin.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="自动识别 Bilibili、抖音、X、Instagram 和 YouTube，下载并导出作品")
+    parser = argparse.ArgumentParser(description="自动识别单条作品，预览、下载并校验媒体。")
     parser.add_argument("url", nargs="?")
     parser.add_argument("--cookies", default=None)
     parser.add_argument("--no-browser-cookies", action="store_true")
@@ -336,16 +435,24 @@ if __name__ == "__main__":
     parser.add_argument("--session-stdin", action="store_true", help="Read an in-memory web login snapshot from stdin")
     parser.add_argument("--mode", choices=("video", "audio"), default="video")
     parser.add_argument("--video-format", choices=VIDEO_FORMATS, default="mp4")
-    parser.add_argument("--image-format", choices=IMAGE_FORMATS, default="png")
+    parser.add_argument("--image-format", choices=EXPORT_IMAGE_FORMATS, default="png")
     parser.add_argument("--audio-bitrate", choices=AUDIO_BITRATES, type=int, default=192)
-    parser.add_argument("--extract-audio", metavar="PATH", help="Export a local video's audio to MP3, preserving the video")
+    parser.add_argument("--audio-format", choices=AUDIO_FORMATS, default="mp3")
+    parser.add_argument("--quality", type=int, choices=QUALITIES, default=0)
+    parser.add_argument("--high-fps", action="store_true")
+    parser.add_argument("--asset-kind", choices=ASSET_KINDS, default="all")
+    parser.add_argument("--gallery-indices", default="")
+    parser.add_argument("--inspect-post", action="store_true")
+    parser.add_argument("--subtitle", choices=SUBTITLE_FORMATS, default="off")
+    parser.add_argument("--subtitle-lang", default="auto")
+    parser.add_argument("--extract-audio", metavar="PATH", help="Export a local video's audio without modifying the video")
     args = parser.parse_args()
     try:
         if args.scan_browsers:
             report, _ = scan_accounts(on_progress=lambda message: emit("scan_progress", message=message))
             emit("accounts", sources=report)
         elif args.extract_audio:
-            result = extract_audio(args.extract_audio, OUTPUT, bitrate=args.audio_bitrate,
+            result = extract_audio(args.extract_audio, OUTPUT, bitrate=args.audio_bitrate, audio_format=args.audio_format,
                                    progress=lambda message: emit("stage", message=message))
             result.update(platform="local")
             emit("complete", **result)
@@ -357,7 +464,10 @@ if __name__ == "__main__":
                      browser_source=args.browser_source,
                      session_cookies=session.get("cookies"), user_agent=session.get("user_agent"),
                      mode=args.mode, video_format=args.video_format, image_format=args.image_format,
-                     audio_bitrate=args.audio_bitrate)
+                     audio_bitrate=args.audio_bitrate, audio_format=args.audio_format,
+                     quality=args.quality, high_fps=args.high_fps, asset_kind=args.asset_kind,
+                     gallery_indices=args.gallery_indices, inspect_post=args.inspect_post,
+                     subtitle=args.subtitle, subtitle_lang=args.subtitle_lang)
         else:
             parser.error("请提供视频链接，或使用 --scan-browsers 扫描登录状态")
     except Exception as exc:

@@ -68,7 +68,7 @@ class WebLogin(QObject):
         start = {"bilibili": "https://www.bilibili.com/", "douyin": "https://www.douyin.com/",
                  "x": "https://x.com/i/flow/login", "instagram": "https://www.instagram.com/accounts/login/",
                  "youtube": "https://www.youtube.com/"}
-        view.setUrl(QUrl(url or start[key]))
+        view.setUrl(QUrl(url or start.get(key, f"https://{site.hosts[0]}/")))
         self.windows.append(window)
         window.show()
 

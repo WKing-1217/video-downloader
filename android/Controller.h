@@ -11,6 +11,12 @@ class Controller : public QObject {
     Q_PROPERTY(QString saveLocation READ saveLocation NOTIFY changed)
     Q_PROPERTY(bool storageBusy READ storageBusy NOTIFY changed)
     Q_PROPERTY(int queuedCount READ queuedCount NOTIFY changed)
+    Q_PROPERTY(QVariantList tasks READ tasks NOTIFY tasksChanged)
+    Q_PROPERTY(bool queuePaused READ queuePaused NOTIFY tasksChanged)
+    Q_PROPERTY(bool canPause READ canPause NOTIFY changed)
+    Q_PROPERTY(bool mayLogin READ mayLogin NOTIFY changed)
+    Q_PROPERTY(QVariantMap preview READ preview NOTIFY changed)
+    Q_PROPERTY(QVariantMap options READ options WRITE setOptions NOTIFY changed)
     Q_PROPERTY(QString queueStatus READ queueStatus NOTIFY changed)
     Q_PROPERTY(int page READ page WRITE setPage NOTIFY changed)
     Q_PROPERTY(QString link READ link WRITE setLink NOTIFY changed)
@@ -55,6 +61,18 @@ public:
     int queuedCount() const;
     QString queueStatus() const { return m_page == 1 ? m_audioQueueStatus : m_videoQueueStatus; }
     Q_INVOKABLE void clearQueue();
+    Q_INVOKABLE void editQueue(const QString &id, const QString &action);
+    Q_INVOKABLE void pauseQueue(bool pause);
+    Q_INVOKABLE void inspect();
+    Q_INVOKABLE void organize(const QStringList &ids, const QString &action, const QString &value = {});
+    Q_INVOKABLE void processLocal(const QStringList &ids, const QVariantMap &options);
+    QVariantList tasks() const;
+    bool queuePaused() const { return m_paused; }
+    bool canPause() const { return taskBusy() && !m_active.key.isEmpty() && !m_active.inspect && !m_pausing; }
+    bool mayLogin() const;
+    QVariantMap preview() const { return current().preview; }
+    QVariantMap options() const { return current().options; }
+    void setOptions(const QVariantMap &options);
     int page() const { return m_page; }
     void setPage(int value);
     QString link() const { return current().link; }
@@ -63,7 +81,11 @@ public:
     QString status() const { return current().status; }
     QString details() const { return current().details; }
     QString logs() const { return m_page == 2 ? m_video.logs + m_audio.logs : current().logs; }
-    bool busy() const { return m_busy || m_pickerPending || m_storageBusy || !m_queue.isEmpty(); }
+    bool busy() const {
+        if (m_busy || m_pickerPending || m_storageBusy) return true;
+        for (const auto &task : m_queue) if (task.failure.isEmpty() && !m_paused) return true;
+        return false;
+    }
     bool taskBusy() const { return m_busy && currentMode() == m_activeMode; }
     bool hasTask() const { return current().hasTask; }
     bool complete() const { return !current().result.isEmpty(); }
@@ -103,22 +125,35 @@ public:
     Q_INVOKABLE void installUpdate();
 signals:
     void changed();
+    void tasksChanged();
 private:
     struct PendingDownload {
         QString link, platform, mode, videoFormat, imageFormat, key;
         int audioBitrate = 192;
+        QVariantMap options;
+        QString token, failure;
+        bool inspect = false;
+        QString identity(const QString &url) const;
+        QJsonObject toJson() const;
     };
+    void checkpoint();
+    void restoreQueue();
+    void finishPending(const QString &event, const QJsonObject &data);
     void startPending(const PendingDownload &task);
     void startNext();
     bool nativeWorkerRunning() const;
     QString &currentQueueStatus() { return m_page == 1 ? m_audioQueueStatus : m_videoQueueStatus; }
     QQueue<PendingDownload> m_queue;
+    PendingDownload m_active;
+    bool m_paused = false, m_pausing = false;
     QString m_activeKey, m_videoQueueStatus, m_audioQueueStatus;
     struct TransferState {
         QString link, platform, title, status, details, logs;
         bool hasTask = false;
         double progress = 0;
         QJsonObject result;
+        QVariantMap options, preview;
+        bool failed = false, loginRequired = false;
     };
     TransferState &current() { return m_page == 1 ? m_audio : m_video; }
     const TransferState &current() const { return m_page == 1 ? m_audio : m_video; }

@@ -1,5 +1,6 @@
 """Transactional media catalogue. No browser data or video bytes enter this DB."""
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,17 @@ import uuid
 from runtime_paths import data_dir
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".ts"}
-AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus"}
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif", ".avif"}
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma", ".mka", ".weba"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif", ".avif", ".heic", ".heif"}
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | IMAGE_EXTENSIONS
 EXCLUDED_FOLDERS = {"未通过校验", ".downloads", ".downloader-temp", "__pycache__"}
+LIBRARY_QUERY = """
+    SELECT media.*, COALESCE(o.favorite,0) AS favorite, COALESCE(o.pinned,0) AS pinned,
+           COALESCE(o.collection,'') AS collection, COALESCE(o.tags,'') AS tags,
+           COALESCE(r.removed,0) AS recycled
+    FROM media LEFT JOIN organization o ON o.media_id=media.id
+    LEFT JOIN recycle_bin r ON r.media_id=media.id
+"""
 
 
 def path_key(path):
@@ -24,6 +32,37 @@ def path_key(path):
 def file_identity(path):
     stat = Path(path).stat()
     return f"{stat.st_dev}:{stat.st_ino}" if stat.st_ino else ""
+
+
+def member_signature(path):
+    path = regular_path(path)
+    stat = path.stat()
+    if not path.is_file():
+        raise ValueError("回收站成员不是普通文件。")
+    identity = f"{stat.st_dev}:{stat.st_ino}"
+    # Small album images and receipts can also be edited in place by programs
+    # that restore the original timestamp. Keep an independent content check.
+    if not stat.st_ino or path.suffix.lower() in IMAGE_EXTENSIONS | {".json"}:
+        with path.open("rb") as stream:
+            identity += ":" + hashlib.file_digest(stream, "sha256").hexdigest()
+    return f"{identity}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def record_members(db, identifier, files):
+    db.execute("DELETE FROM recycle_members WHERE media_id=?", (identifier,))
+    db.executemany("INSERT INTO recycle_members VALUES(?,?,?)",
+                   ((identifier, Path(path).name, member_signature(path)) for path in files))
+
+
+def validate_members(db, identifier, files):
+    expected = dict(db.execute("SELECT name,signature FROM recycle_members WHERE media_id=?", (identifier,)))
+    try:
+        current = {Path(path).name: member_signature(path) for path in files}
+    except FileNotFoundError as error:
+        raise ValueError("回收站中有文件缺失，已停止操作。") from error
+    if not expected or len(expected) != len(files) or current != expected:
+        raise ValueError("回收站文件已被替换或缺少原始校验记录，已停止操作。")
+    return expected
 
 
 def read_receipt(path):
@@ -97,6 +136,18 @@ class LibraryStore:
                     CREATE INDEX IF NOT EXISTS media_identity ON media(file_id);
                     PRAGMA user_version=1;
                     """)
+            # Additive tables keep organization independent of source/receipt JSON.
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS organization(
+                    media_id INTEGER PRIMARY KEY, favorite INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0, collection TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS recycle_bin(
+                    media_id INTEGER PRIMARY KEY, removed REAL NOT NULL, token TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS recycle_members(
+                    media_id INTEGER NOT NULL, name TEXT NOT NULL, signature TEXT NOT NULL,
+                    PRIMARY KEY(media_id, name));
+            """)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
@@ -116,7 +167,7 @@ class LibraryStore:
     def rows(self, *, include_hidden=False):
         with closing(self.connect()) as db:
             where = "" if include_hidden else " WHERE hidden=0"
-            return [dict(row) for row in db.execute("SELECT * FROM media" + where + " ORDER BY completed DESC,id DESC")]
+            return [dict(row) for row in db.execute(LIBRARY_QUERY + where + " ORDER BY completed DESC,id DESC")]
 
     def relocate(self, records, roots, save_location):
         """Keep IDs and history; location changes are idempotent for crash recovery."""
@@ -128,6 +179,8 @@ class LibraryStore:
                 if path_key(current["path"]) not in {path_key(record["old"]), path_key(record["new"])}:
                     raise RuntimeError("视频库位置已变化，请刷新后重试。")
                 destination = Path(record["new"])
+                if record.get("recycle_members"):
+                    record_members(db, record["id"], record["recycle_members"])
                 db.execute("UPDATE media SET path=?,path_key=?,metadata=?,file_id=?,mtime=?,thumb=? WHERE id=?",
                            (str(destination), path_key(destination), record["metadata"],
                             file_identity(destination), destination.stat().st_mtime, record["thumb"], record["id"]))
@@ -137,12 +190,13 @@ class LibraryStore:
 
     def get(self, identifier):
         with closing(self.connect()) as db:
-            row = db.execute("SELECT * FROM media WHERE id=?", (identifier,)).fetchone()
+            row = db.execute(LIBRARY_QUERY + " WHERE media.id=?", (identifier,)).fetchone()
             return dict(row) if row else None
 
     def find_source(self, key):
         with closing(self.connect()) as db:
-            rows = db.execute("SELECT * FROM media WHERE source_key=? AND hidden=0 AND state='ready'", (key,))
+            rows = db.execute("""SELECT * FROM media WHERE source_key=? AND hidden=0 AND state='ready'
+                              ORDER BY completed DESC, id DESC""", (key,))
             return next((dict(row) for row in rows if Path(row["path"]).exists()), None)
 
     def upsert(self, path, metadata=None, *, source_key="", completed=False):
@@ -157,7 +211,8 @@ class LibraryStore:
             if old and old["hidden"] and not completed:
                 return None
             if old is None and identity:
-                candidates = db.execute("SELECT * FROM media WHERE file_id=?", (identity,)).fetchall()
+                candidates = db.execute("""SELECT * FROM media WHERE file_id=?
+                    AND id NOT IN (SELECT media_id FROM recycle_bin)""", (identity,)).fetchall()
                 old = next((row for row in candidates if not Path(row["path"]).exists()), None)
             if old and old["hidden"] and not completed:
                 return None
@@ -186,13 +241,19 @@ class LibraryStore:
             return db.execute("""INSERT INTO media(path,path_key,title,duration,size,completed,kind,source_key,
               metadata,file_id,mtime,state,thumb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", values).lastrowid
 
-    def update(self, identifier, **values):
+    def update(self, identifier, *, expected=None, **values):
         allowed = {"duration", "size", "state", "thumb", "hidden", "metadata", "title"}
         if not values or not set(values).issubset(allowed):
             raise ValueError("Unsupported catalogue update")
         with closing(self.connect()) as db, db:
-            db.execute("UPDATE media SET " + ",".join(key + "=?" for key in values) + " WHERE id=?",
-                       (*values.values(), identifier))
+            # Background probing must never revert a newer receipt or a move.
+            query = "UPDATE media SET " + ",".join(key + "=?" for key in values) + " WHERE id=?"
+            params = [*values.values(), identifier]
+            if expected:
+                for field in ("path_key", "file_id", "mtime", "metadata", "hidden"):
+                    query += " AND " + field + "=?"
+                    params.append(expected[field])
+            return db.execute(query, params).rowcount == 1
 
     def remove_record(self, identifier):
         self.update(identifier, hidden=1)
@@ -269,7 +330,9 @@ class LibraryStore:
 
     def scan(self, cancelled=None):
         count = 0
-        galleries = [item for item in self.rows(include_hidden=True) if item["kind"] == "gallery"]
+        catalogue = self.rows(include_hidden=True)
+        galleries = [item for item in catalogue if item["kind"] == "gallery"]
+        loose_images = {item["path_key"] for item in catalogue if item["kind"] == "image"}
         by_path = {item["path_key"]: item for item in galleries}
         by_identity = {item["file_id"]: item for item in galleries if item["file_id"]}
         for folder in self.roots():
@@ -279,7 +342,8 @@ class LibraryStore:
                 if cancelled and cancelled.is_set():
                     return count
                 directories[:] = [name for name in directories if name not in EXCLUDED_FOLDERS
-                                  and not name.startswith(".") and not (Path(current) / name).is_symlink()]
+                                  and not name.startswith(".") and not (Path(current) / name).is_symlink()
+                                  and not getattr(Path(current) / name, "is_junction", lambda: False)()]
                 current = Path(current)
                 saved_album = by_path.get(path_key(current))
                 if saved_album is None:
@@ -311,7 +375,8 @@ class LibraryStore:
                         continue
                 album_members = set()
                 if path_key(current) != path_key(folder):
-                    content = discover_album(current, files)
+                    content = discover_album(current, [name for name in files
+                                                       if path_key(current / name) not in loose_images])
                     if content:
                         try:
                             self.upsert(current, content)

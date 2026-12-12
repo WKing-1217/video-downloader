@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(AndroidShareLinksTest LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_AUTOMOC ON)
+find_package(Qt6 REQUIRED COMPONENTS Gui)
+add_executable(share_links_test main.cpp ../../Controller.h)
+target_link_libraries(share_links_test PRIVATE Qt6::Gui)
+target_compile_definitions(share_links_test PRIVATE APP_VERSION="test" VD_QUEUE_TEST)

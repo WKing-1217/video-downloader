@@ -56,7 +56,7 @@ class ElidedLabel(QLabel):
         self.setToolTip(text)
 
     def setText(self, text):
-        super().setText(text)
+        super().setText(" ".join(text.splitlines()))
         self.setToolTip(text)
 
     def minimumSizeHint(self):
@@ -67,7 +67,7 @@ class ElidedLabel(QLabel):
         painter.setPen(self.palette().windowText().color())
         painter.setFont(self.font())
         painter.drawText(self.contentsRect(), Qt.AlignLeft | Qt.AlignVCenter,
-                         self.fontMetrics().elidedText(self.text(), Qt.ElideRight, self.contentsRect().width()))
+                         self.fontMetrics().elidedText(" ".join(self.text().splitlines()), Qt.ElideRight, self.contentsRect().width()))
 
 
 class IconBadge(QLabel):

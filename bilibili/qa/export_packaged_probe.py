@@ -17,13 +17,18 @@ args = parser.parse_args()
 binary = args.binary.resolve()
 if not args.source and (not binary.is_file() or not binary.is_relative_to(ROOT)):
     raise RuntimeError("Choose the built application inside this workspace")
-work = ROOT / "build" / ("export-pkg-" + format(time.time_ns(), "x"))
+work = ROOT / "build" / "v26" / ("export-pkg-" + format(time.time_ns(), "x"))
 output = work / "media"
 data = work / "preferences/LocalVideoDownloader"
 for folder in (output, data):
     folder.mkdir(parents=True, exist_ok=True)
 video = output / "已有视频.mp4"
-shutil.copy2(ROOT / "build/v2-fixtures/sample.mp4", video)
+sample = ROOT / "build/v2-fixtures/sample.mp4"
+if sample.is_file():
+    shutil.copy2(sample, video)
+else:
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:d=6",
+                    "-f", "lavfi", "-i", "sine=d=6", "-c:v", "libx264", "-c:a", "aac", str(video)], check=True)
 version = json.loads((ROOT / "version.json").read_text(encoding="utf-8"))["version"]
 (work / "qa-export-fixture.json").write_text(json.dumps({"product": "LocalVideoDownloader", "nonce": uuid.uuid4().hex,
       "video": str(video), "output": str(output), "expected_version": version, "expect_frozen": not args.source}, ensure_ascii=False), encoding="utf-8")

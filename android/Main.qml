@@ -37,6 +37,31 @@ ApplicationWindow {
     readonly property int progressHeight: 8
     readonly property int progressCycleDuration: 1100
     readonly property int metadataTextSize: 14
+    readonly property int compactGap: gap / 2
+    readonly property var preference: downloadApp.options || ({})
+    readonly property var previewData: downloadApp.preview || ({})
+    readonly property var taskList: downloadApp.tasks || []
+    readonly property string audioAction: preference.audioFormat === "original" ? "提取原始音轨" :
+        "提取 " + (preference.audioFormat || "mp3").toUpperCase()
+    property bool showOptions: false
+    property bool showTasks: false
+    function choose(field, value) {
+        let profile = Object.assign({}, preference)
+        if (value === null || value === "") delete profile[field]
+        else profile[field] = value
+        downloadApp.options = profile
+    }
+    function toggle(values, item) {
+        return values.indexOf(item) >= 0 ? values.filter(v => v !== item) : values.concat([item])
+    }
+    function thumbnail(url) {
+        if (!url) return ""
+        return Qt.platform.os === "android" ? "image://preview/" +
+            Qt.btoa(url).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : url
+    }
+    function singleLine(text) {
+        return (text || "").replace(/\s+/g, " ").trim()
+    }
     font.pixelSize: 16
     palette.text: ink
     palette.windowText: ink
@@ -54,7 +79,12 @@ ApplicationWindow {
             c.reset(); c.scale(width / 24, height / 24)
             c.strokeStyle = stroke; c.lineWidth = 1.7; c.lineCap = "round"; c.lineJoin = "round"
             c.beginPath()
-            if (kind === "audio") {
+            if (kind === "options") {
+                c.moveTo(3, 7); c.lineTo(7, 7); c.moveTo(12, 7); c.lineTo(21, 7)
+                c.moveTo(3, 17); c.lineTo(13, 17); c.moveTo(18, 17); c.lineTo(21, 17)
+                c.moveTo(12, 7); c.arc(9.5, 7, 2.5, 0, 2 * Math.PI)
+                c.moveTo(18, 17); c.arc(15.5, 17, 2.5, 0, 2 * Math.PI)
+            } else if (kind === "audio") {
                 c.moveTo(10, 17); c.lineTo(10, 5); c.lineTo(20, 3); c.lineTo(20, 15)
                 c.moveTo(10, 9); c.lineTo(20, 7)
                 c.moveTo(10, 17); c.ellipse(4, 15, 6, 4)
@@ -157,6 +187,29 @@ ApplicationWindow {
             }
         }
     }
+    component EditField: TextField {
+        implicitHeight: window.controlHeight
+        leftPadding: 12; rightPadding: 12
+        selectByMouse: true
+        color: window.ink; placeholderTextColor: window.muted
+        Accessible.name: placeholderText
+        background: OutlinedSurface { radius: 8; outlineColor: parent.activeFocus ? window.accent : window.borderColor }
+    }
+    component PreferenceRow: RowLayout {
+        id: pref
+        required property string label
+        required property string key
+        required property var codes
+        required property var choices
+        Layout.fillWidth: true; spacing: window.compactGap
+        Label { text: pref.label; Layout.preferredWidth: 64; color: window.muted }
+        FormatSelect {
+            Layout.fillWidth: true; Layout.preferredWidth: 1
+            model: pref.choices
+            currentIndex: Math.max(0, pref.codes.indexOf(window.preference[pref.key]))
+            onActivated: window.choose(pref.key, currentIndex === 0 ? null : pref.codes[currentIndex])
+        }
+    }
     component FormatSelect: ComboBox {
         id: combo
         implicitHeight: window.controlHeight
@@ -221,6 +274,18 @@ ApplicationWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 text: "视频下载器"; font.pixelSize: 18; font.weight: Font.DemiBold; color: window.ink
             }
+            ActionButton {
+                anchors.right: parent.right; anchors.rightMargin: window.compactGap
+                anchors.verticalCenter: parent.verticalCenter
+                visible: (downloadApp.page === 0 || downloadApp.page === 1) && window.taskList.length > 0
+                text: "任务 " + window.taskList.length
+                quiet: true
+                onClicked: {
+                    Qt.inputMethod.hide()
+                    window.showTasks = !window.showTasks
+                    if (window.showTasks) transferScroll.contentItem.contentY = 0
+                }
+            }
         }
     }
     Rectangle {
@@ -256,7 +321,9 @@ ApplicationWindow {
                     checkable: true
                     checked: downloadApp.page === modelData.page
                     onClicked: {
-                        linkField.focus = false; Qt.inputMethod.hide(); downloadApp.page = modelData.page
+                        linkField.focus = false; Qt.inputMethod.hide()
+                        window.showOptions = false; window.showTasks = false
+                        downloadApp.page = modelData.page
                         if (modelData.page === 3) downloadApp.refreshLibrary()
                     }
                     contentItem: Item {
@@ -291,15 +358,61 @@ ApplicationWindow {
         anchors.topMargin: appHeader.height; anchors.bottomMargin: appFooter.height
         contentWidth: availableWidth
         leftPadding: window.inset + Math.max(SafeArea.margins.left, window.previewSafeLeft); rightPadding: window.inset + Math.max(SafeArea.margins.right, window.previewSafeRight)
-        topPadding: window.height < 500 ? 12 : downloadApp.hasTask ? 20 : 44; bottomPadding: 24
+        topPadding: window.height < 500 ? 12 : downloadApp.hasTask || window.showOptions || window.showTasks ? 20 : 44; bottomPadding: 24
         clip: true
         ColumnLayout {
             width: transferScroll.availableWidth
             spacing: window.gap
+            ColumnLayout {
+                Layout.fillWidth: true; spacing: window.compactGap
+                visible: window.showTasks && window.taskList.length > 0
+                RowLayout {
+                    Layout.fillWidth: true
+                    ActionButton {
+                        text: downloadApp.queuePaused ? "继续队列" : "暂停队列"
+                        primary: true; onClicked: downloadApp.pauseQueue(!downloadApp.queuePaused)
+                    }
+                    Item { Layout.fillWidth: true }
+                    ActionButton { text: "清空等待"; quiet: true; onClicked: downloadApp.clearQueue() }
+                }
+                Repeater {
+                    model: parent.visible ? window.taskList : []
+                    delegate: ColumnLayout {
+                        required property var modelData
+                        required property int index
+                        id: pending
+                        Layout.fillWidth: true; spacing: 0
+                        Label {
+                            text: pending.modelData.title; color: window.ink
+                            Layout.fillWidth: true; elide: Text.ElideMiddle; textFormat: Text.PlainText
+                        }
+                        Label {
+                            visible: !!pending.modelData.error
+                            text: pending.modelData.error || ""; color: window.muted; font.pixelSize: window.metadataTextSize
+                            Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            ActionButton {
+                                quiet: true; text: pending.modelData.error ? "重试" : "置顶"
+                                enabled: !!pending.modelData.error || pending.index > 0
+                                onClicked: downloadApp.editQueue(pending.modelData.id, pending.modelData.error ? "retry" : "first")
+                            }
+                            ActionButton {
+                                visible: !pending.modelData.error && pending.index + 1 < window.taskList.length
+                                quiet: true; text: "置底"; onClicked: downloadApp.editQueue(pending.modelData.id, "last")
+                            }
+                            Item { Layout.fillWidth: true }
+                            ActionButton { quiet: true; text: "移除"; onClicked: downloadApp.editQueue(pending.modelData.id, "remove") }
+                        }
+                        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: window.borderColor }
+                    }
+                }
+            }
             Label {
-                visible: window.height >= 500
+                visible: window.height >= 500 && !downloadApp.hasTask && !window.showOptions && !(window.showTasks && window.taskList.length)
                 Layout.fillWidth: true; Layout.bottomMargin: 8
-                text: downloadApp.page === 1 ? "提取 MP3" : "你好，今天想保存什么？"
+                text: downloadApp.page === 1 ? window.audioAction : "你好，今天想保存什么？"
                 horizontalAlignment: Text.AlignHCenter
                 font.pixelSize: window.pageTitleSize; font.weight: Font.Medium; color: window.ink
                 wrapMode: Text.Wrap
@@ -316,16 +429,23 @@ ApplicationWindow {
                         Layout.fillWidth: true; Layout.fillHeight: true
                         text: downloadApp.link
                         onTextChanged: if (text !== downloadApp.link) downloadApp.link = text
-                        placeholderText: "输入链接"
+                        placeholderText: "输入或粘贴链接"
                         color: window.ink; placeholderTextColor: window.muted
-                        wrapMode: TextEdit.Wrap; selectByMouse: true
+                        wrapMode: TextEdit.Wrap; selectByMouse: true; clip: true
                         padding: 4; font.pixelSize: 16
                         background: Item {}
                         onActiveFocusChanged: if (activeFocus) transferScroll.contentItem.contentY = 0
-                        Accessible.name: downloadApp.page === 1 ? "提取 MP3 的作品链接" : "视频链接"
+                        Accessible.name: downloadApp.page === 1 ? window.audioAction + " 的作品链接" : "视频链接"
                     }
                     RowLayout {
                         Layout.fillWidth: true
+                        Button {
+                            implicitWidth: 44; implicitHeight: 44
+                            Accessible.name: "下载选项"
+                            onClicked: { Qt.inputMethod.hide(); window.showTasks = false; window.showOptions = !window.showOptions }
+                            contentItem: LineIcon { kind: "options"; stroke: window.showOptions ? window.accent : window.ink }
+                            background: Rectangle { color: window.showOptions ? window.selectedColor : "transparent"; radius: 22 }
+                        }
                         Item { Layout.fillWidth: true }
                         Button {
                             implicitWidth: 44; implicitHeight: 44
@@ -337,19 +457,168 @@ ApplicationWindow {
                         }
                         Button {
                             implicitWidth: 44; implicitHeight: 44
-                            Accessible.name: downloadApp.page === 1 ? "开始提取 MP3" : "开始下载"
+                            Accessible.name: downloadApp.page === 1 ? "开始" + window.audioAction : "开始下载"
                             enabled: !downloadApp.storageBusy
-                            onClicked: { linkField.focus = false; Qt.inputMethod.hide(); downloadApp.start() }
+                            onClicked: { linkField.focus = false; Qt.inputMethod.hide(); window.showOptions = false; downloadApp.start() }
                             contentItem: LineIcon { kind: "arrow"; stroke: "white" }
                             background: Rectangle { color: parent.enabled ? window.accent : window.disabledAccent; radius: 22 }
                         }
                     }
                 }
             }
+            ColumnLayout {
+                id: optionsSection
+                visible: window.showOptions
+                Layout.fillWidth: true; spacing: window.compactGap
+                readonly property bool videoMode: downloadApp.page === 0
+                readonly property var photos: window.previewData.images || []
+                readonly property var parts: window.previewData.parts || []
+                readonly property var selectedPhotos: window.preference.indices ? window.preference.indices.split(",") : []
+                PreferenceRow {
+                    visible: optionsSection.videoMode; key: "asset"; label: "保存"
+                    codes: ["all","video","cover","images","live","music"]
+                    choices: ["完整作品","仅视频","仅封面","仅图片","仅实况","仅配乐"]
+                }
+                PreferenceRow {
+                    visible: optionsSection.videoMode && (!window.preference.asset || window.preference.asset === "video")
+                    key: "quality"; label: "画质"
+                    codes: [0,2160,1440,1080,720]; choices: ["自动最佳","最高 2160p","最高 1440p","最高 1080p","最高 720p"]
+                }
+                CheckBox {
+                    visible: optionsSection.videoMode && (!window.preference.asset || window.preference.asset === "video")
+                    text: "优先高帧率"; checked: !!window.preference.fps
+                    onToggled: window.choose("fps", checked ? true : null)
+                }
+                PreferenceRow {
+                    visible: optionsSection.videoMode && (!window.preference.asset || window.preference.asset === "video")
+                    key: "subtitle"; label: "字幕"
+                    codes: ["off","srt","vtt","txt"]; choices: ["不下载","SRT","VTT","TXT"]
+                }
+                PreferenceRow {
+                    visible: optionsSection.videoMode && !!window.preference.subtitle
+                    key: "lang"; label: "语言"
+                    codes: ["auto"].concat(window.previewData.subtitles || [])
+                    choices: ["自动选择"].concat(window.previewData.subtitles || [])
+                }
+                PreferenceRow {
+                    visible: !optionsSection.videoMode; key: "audioFormat"; label: "音频"
+                    codes: ["mp3","original","aac","flac"]; choices: ["MP3","原始音轨","AAC","FLAC"]
+                }
+                CheckBox {
+                    text: "这次重新下载已有文件"; checked: !!window.preference.force
+                    onToggled: window.choose("force", checked ? true : null)
+                }
+                ActionButton {
+                    Layout.fillWidth: true; text: "预览作品"; enabled: !downloadApp.busy && !!downloadApp.platform
+                    onClicked: { linkField.focus = false; Qt.inputMethod.hide(); downloadApp.inspect() }
+                }
+                Label {
+                    visible: !!window.previewData.title
+                    text: window.previewData.title || ""; textFormat: Text.PlainText; wrapMode: Text.Wrap
+                    Layout.fillWidth: true; maximumLineCount: 3; elide: Text.ElideRight
+                }
+                Label {
+                    visible: !!text; color: window.muted; font.pixelSize: window.metadataTextSize
+                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                    text: [window.previewData.author, (window.previewData.heights || []).map(h => h + "p").join(" / "),
+                           optionsSection.photos.length ? optionsSection.photos.length + " 张图片" : "",
+                           window.previewData.music ? "有配乐" : ""].filter(v => !!v).join(" · ")
+                }
+                Image {
+                    visible: !!window.previewData.thumbnail && !optionsSection.photos.length
+                    source: visible ? window.thumbnail(window.previewData.thumbnail) : ""
+                    sourceSize: Qt.size(480, 270); asynchronous: true; fillMode: Image.PreserveAspectFit
+                    Layout.fillWidth: true; Layout.preferredHeight: window.controlHeight * 3
+                }
+                Label {
+                    visible: photoList.visible
+                    text: optionsSection.selectedPhotos.length ? "已选 " + optionsSection.selectedPhotos.length + " 张" : "默认全部 · 点选需要的图片"
+                    color: window.muted; font.pixelSize: window.metadataTextSize
+                }
+                ListView {
+                    id: photoList
+                    visible: optionsSection.videoMode && optionsSection.photos.length > 0
+                            && ["all","images","live"].indexOf(window.preference.asset || "all") >= 0
+                    Layout.fillWidth: true; Layout.preferredHeight: window.controlHeight * 3
+                    orientation: ListView.Horizontal; clip: true; spacing: window.compactGap
+                    model: optionsSection.photos
+                    delegate: Button {
+                        id: photo
+                        objectName: "choosePhoto" + number
+                        required property var modelData
+                        readonly property string number: String(modelData.index)
+                        readonly property bool chosen: optionsSection.selectedPhotos.indexOf(number) >= 0
+                        width: window.controlHeight * 2; height: photoList.height
+                        Accessible.name: "图片 " + number + (chosen ? " 已选" : "")
+                        padding: 4
+                        background: OutlinedSurface { radius: 8; outlineWidth: photo.chosen ? 2 : 1; outlineColor: photo.chosen ? window.accent : window.borderColor }
+                        contentItem: ColumnLayout {
+                            Image {
+                                id: photoImage
+                                Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredHeight: 1; Layout.preferredWidth: 1
+                                source: photo.visible ? window.thumbnail(photo.modelData.url) : ""; sourceSize: Qt.size(240, 240)
+                                asynchronous: true; fillMode: Image.PreserveAspectFit
+                                Label {
+                                    anchors.centerIn: parent; visible: photoImage.status === Image.Error || photoImage.status === Image.Loading
+                                    text: photoImage.status === Image.Error ? "暂无预览" : "加载中"
+                                    color: window.muted; font.pixelSize: 13
+                                }
+                            }
+                            Label {
+                                Layout.alignment: Qt.AlignHCenter; font.pixelSize: window.metadataTextSize
+                                text: (photo.chosen ? "已选 " : "") + photo.number + (photo.modelData.live ? " 实况" : "")
+                                color: photo.chosen ? window.accent : window.muted
+                            }
+                        }
+                        onClicked: window.choose("indices", window.toggle(optionsSection.selectedPhotos, number).join(","))
+                    }
+                }
+                ColumnLayout {
+                    visible: optionsSection.parts.length > 0; Layout.fillWidth: true
+                    property var chosenParts: []
+                    id: partOptions
+                    onVisibleChanged: chosenParts = []
+                    Label {
+                        Layout.fillWidth: true
+                        text: (window.previewData.playlist_limit ? "最多预览 " + window.previewData.playlist_limit + " 集 · " : "") +
+                              "已选 " + partOptions.chosenParts.length + " / " + optionsSection.parts.length
+                        color: window.muted; font.pixelSize: window.metadataTextSize
+                    }
+                    ListView {
+                        model: optionsSection.parts; Layout.fillWidth: true
+                        Layout.preferredHeight: Math.min(contentHeight, window.controlHeight * 4); clip: true
+                        delegate: CheckBox {
+                            required property var modelData
+                            width: ListView.view.width; height: window.controlHeight
+                            text: "P" + modelData.index + " · " + window.singleLine(modelData.title)
+                            checked: partOptions.chosenParts.indexOf(modelData.url) >= 0
+                            enabled: checked || partOptions.chosenParts.length < 64
+                            onToggled: partOptions.chosenParts = window.toggle(partOptions.chosenParts, modelData.url)
+                        }
+                    }
+                    ActionButton {
+                        Layout.fillWidth: true; text: "下载已选分集"; enabled: partOptions.chosenParts.length > 0
+                        onClicked: {
+                            downloadApp.link = partOptions.chosenParts.join("\n")
+                            window.showOptions = false
+                            downloadApp.start()
+                        }
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    ActionButton { text: "重置"; quiet: true; onClicked: downloadApp.options = ({}) }
+                    Item { Layout.fillWidth: true }
+                    ActionButton {
+                        text: "开始"; primary: true; enabled: !!downloadApp.platform && !downloadApp.storageBusy
+                        onClicked: { window.showOptions = false; downloadApp.start() }
+                    }
+                }
+            }
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
                 ActionButton {
-                    visible: !!downloadApp.platform
+                    visible: !!downloadApp.mayLogin
                     text: "网页登录"; quiet: true; enabled: !downloadApp.busy && !downloadApp.storageBusy
                     onClicked: downloadApp.login()
                 }
@@ -363,10 +632,13 @@ ApplicationWindow {
                 }
             }
             RowLayout {
-                visible: downloadApp.queuedCount > 0
+                visible: window.taskList.length > 0 && !window.showTasks
                 Layout.fillWidth: true
-                Label { text: "等待 " + downloadApp.queuedCount; color: window.muted; Layout.fillWidth: true }
-                ActionButton { text: "清空等待"; quiet: true; onClicked: downloadApp.clearQueue() }
+                ActionButton {
+                    text: "查看任务 " + window.taskList.length; quiet: true; Layout.fillWidth: true
+                    onClicked: { window.showTasks = true; transferScroll.contentItem.contentY = 0 }
+                }
+                ActionButton { visible: !!downloadApp.queuePaused; text: "继续"; primary: true; onClicked: downloadApp.pauseQueue(false) }
             }
             Label {
                 visible: !!downloadApp.queueStatus; text: downloadApp.queueStatus
@@ -381,8 +653,8 @@ ApplicationWindow {
                     id: taskBody
                     anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                     anchors.margins: 16; spacing: 12
-                    Label { text: downloadApp.title; font.pixelSize: 18; font.weight: Font.DemiBold; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                    Label { text: downloadApp.status; color: window.muted; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                    Label { text: downloadApp.title; textFormat: Text.PlainText; font.pixelSize: 18; font.weight: Font.DemiBold; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight; Layout.fillWidth: true }
+                    Label { text: downloadApp.status; textFormat: Text.PlainText; color: window.muted; wrapMode: Text.Wrap; Layout.fillWidth: true }
                     ProgressLine {
                         visible: downloadApp.taskBusy || downloadApp.complete
                         Layout.fillWidth: true
@@ -400,9 +672,14 @@ ApplicationWindow {
                         text: "导出 MP3"; Layout.fillWidth: true; enabled: !downloadApp.busy && !downloadApp.storageBusy
                         onClicked: downloadApp.extractLastAudio()
                     }
-                    ActionButton {
+                    RowLayout {
                         visible: downloadApp.taskBusy
-                        text: "取消"; Layout.fillWidth: true; onClicked: downloadApp.cancel()
+                        Layout.fillWidth: true
+                        ActionButton {
+                            visible: !!downloadApp.canPause; text: "暂停"; Layout.fillWidth: true
+                            onClicked: downloadApp.pauseQueue(true)
+                        }
+                        ActionButton { text: "取消"; Layout.fillWidth: true; onClicked: downloadApp.cancel() }
                     }
                 }
             }
@@ -411,10 +688,32 @@ ApplicationWindow {
     ScrollView {
         id: libraryScroll
         objectName: "libraryScroll"
+        property bool selecting: false
+        property var selection: []
+        readonly property bool trash: category.currentIndex === 8
+        function clearSelection() {
+            selecting = false
+            selection = []
+        }
         readonly property var filteredItems: {
             const query = librarySearch.text.trim().toLocaleLowerCase()
-            return downloadApp.libraryItems.filter(function(item) {
-                return !query || ((item.title || "") + " " + (item.details || "")).toLocaleLowerCase().indexOf(query) >= 0
+            const categoryId = category.currentIndex
+            const kind = ["", "", "video", "gallery", "image", "audio", "subtitle"][categoryId]
+            const criterion = ["", "size", "duration", "height"][sortBy.currentIndex]
+            const hashes = {}
+            const rows = downloadApp.libraryItems
+            if (categoryId === 7) rows.forEach(item => {
+                if (!item.trashed && item.sha256) hashes[item.sha256] = (hashes[item.sha256] || 0) + 1
+            })
+            return rows.filter(function(item) {
+                if (!!item.trashed !== trash || (categoryId === 1 && !item.favorite)) return false
+                if (categoryId === 7 && !(hashes[item.sha256] > 1)) return false
+                if (kind && item.kind !== kind) return false
+                return !query || [item.title, item.details, item.platform, item.author, item.group, item.tags]
+                    .join(" ").toLocaleLowerCase().indexOf(query) >= 0
+            }).sort(function(a,b) {
+                if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1
+                return criterion ? (b[criterion] || 0) - (a[criterion] || 0) : 0
             })
         }
         readonly property int resultCount: filteredItems.length
@@ -427,7 +726,20 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 Label { text: "我的作品"; font.pixelSize: window.pageTitleSize; font.weight: Font.DemiBold; Layout.fillWidth: true }
-                ActionButton { text: "刷新"; quiet: true; onClicked: downloadApp.refreshLibrary() }
+                ActionButton {
+                    text: libraryScroll.selecting ? "取消" : "多选"; quiet: true
+                    onClicked: {
+                        if (libraryScroll.selecting) libraryScroll.clearSelection()
+                        else libraryScroll.selecting = true
+                    }
+                }
+                ActionButton {
+                    text: libraryScroll.selecting ? "全选" : "刷新"; quiet: true
+                    onClicked: {
+                        if (libraryScroll.selecting) libraryScroll.selection = libraryScroll.filteredItems.map(row => row.id)
+                        else downloadApp.refreshLibrary()
+                    }
+                }
             }
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
@@ -435,7 +747,8 @@ ApplicationWindow {
                     id: librarySearch
                     objectName: "librarySearch"
                     Layout.fillWidth: true; implicitHeight: window.controlHeight
-                    placeholderText: "搜索作品名称"
+                    placeholderText: "搜索作品、作者、分类或标签"
+                    onTextChanged: libraryScroll.selection = []
                     color: window.ink; placeholderTextColor: window.muted
                     font.pixelSize: 16; leftPadding: 12; rightPadding: 12
                     selectByMouse: true
@@ -448,6 +761,40 @@ ApplicationWindow {
                     onClicked: { librarySearch.clear(); librarySearch.focus = false; Qt.inputMethod.hide() }
                 }
             }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                FormatSelect {
+                    id: category; objectName: "libraryFilter"
+                    Layout.fillWidth: true; Layout.preferredWidth: 1
+                    model: ["全部作品", "我的收藏", "视频", "图文", "图片", "音频", "字幕", "重复文件", "回收站"]
+                    onCurrentIndexChanged: libraryScroll.clearSelection()
+                }
+                FormatSelect {
+                    id: sortBy
+                    Layout.fillWidth: true; Layout.preferredWidth: 1
+                    model: ["最新保存", "文件最大", "时长最长", "分辨率最高"]
+                }
+            }
+            RowLayout {
+                visible: libraryScroll.selecting; Layout.fillWidth: true; spacing: 4
+                Label { text: "已选 " + libraryScroll.selection.length; color: window.muted; Layout.fillWidth: true }
+                ActionButton {
+                    text: libraryScroll.trash ? "还原" : "处理"
+                    enabled: libraryScroll.selection.length > 0 && !downloadApp.storageBusy
+                    onClicked: {
+                        if (!libraryScroll.trash) tools.show(libraryScroll.selection)
+                        else {
+                            downloadApp.organize(libraryScroll.selection, "trashed", "false")
+                            libraryScroll.clearSelection()
+                        }
+                    }
+                }
+                ActionButton {
+                    text: "删除"; quiet: true
+                    enabled: libraryScroll.selection.length > 0 && !downloadApp.storageBusy
+                    onClicked: removeDialog.show(libraryScroll.selection)
+                }
+            }
             Label {
                 visible: !!downloadApp.libraryStatus
                 text: downloadApp.libraryStatus; color: window.muted; Layout.fillWidth: true; wrapMode: Text.Wrap
@@ -455,7 +802,8 @@ ApplicationWindow {
             Label {
                 objectName: "libraryEmptyState"
                 visible: libraryScroll.resultCount === 0
-                text: librarySearch.text.trim() ? "没有找到匹配作品" : "还没有保存的作品"
+                text: librarySearch.text.trim() ? "没有找到匹配作品" : libraryScroll.trash ? "回收站为空" :
+                      category.currentIndex > 0 ? "没有匹配的作品" : "还没有保存的作品"
                 color: window.muted; Layout.fillWidth: true
                 Layout.topMargin: 36; horizontalAlignment: Text.AlignHCenter
             }
@@ -470,22 +818,47 @@ ApplicationWindow {
                         id: libraryBody
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                         anchors.margins: 16; spacing: 12
-                        Label { text: libraryCard.modelData.title || "作品"; font.pixelSize: 16; font.weight: Font.DemiBold; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                        Label { visible: !!libraryCard.modelData.details; text: libraryCard.modelData.details || ""; color: window.muted; font.pixelSize: 14; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                        ActionButton {
-                            visible: libraryCard.modelData.kind === "video"
-                            text: "导出 MP3"; quiet: true; Layout.alignment: Qt.AlignRight
-                            enabled: !downloadApp.busy && !downloadApp.storageBusy
-                            onClicked: downloadApp.extractLibraryAudio(libraryCard.modelData.id)
-                        }
                         RowLayout {
-                            Layout.fillWidth: true; spacing: 8
-                            ActionButton { text: "查看"; Layout.fillWidth: true; onClicked: downloadApp.openLibraryItem(libraryCard.modelData.id) }
-                            ActionButton { text: "分享"; Layout.fillWidth: true; onClicked: downloadApp.shareLibraryItem(libraryCard.modelData.id) }
+                            Layout.fillWidth: true
+                            CheckBox {
+                                visible: libraryScroll.selecting
+                                Accessible.name: "选择作品"
+                                checked: libraryScroll.selection.indexOf(libraryCard.modelData.id) >= 0
+                                onToggled: libraryScroll.selection = window.toggle(libraryScroll.selection, libraryCard.modelData.id)
+                            }
+                            Label {
+                                text: window.singleLine(libraryCard.modelData.title) || "作品"; textFormat: Text.PlainText
+                                font.pixelSize: 16; font.weight: Font.DemiBold
+                                wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight; Layout.fillWidth: true
+                            }
+                        }
+                        Label {
+                            readonly property var row: libraryCard.modelData
+                            text: [row.pinned ? "置顶" : "", row.favorite ? "已收藏" : "", row.group, row.tags, row.author].filter(v => !!v).join(" · ")
+                            visible: !!text; textFormat: Text.PlainText; color: window.accent; font.pixelSize: 14; Layout.fillWidth: true
+                            elide: Text.ElideRight
+                        }
+                        Label { visible: !!libraryCard.modelData.details; text: libraryCard.modelData.details || ""; color: window.muted; font.pixelSize: 14; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        RowLayout {
+                            visible: !libraryScroll.selecting
+                            Layout.fillWidth: true; spacing: 4
+                            ActionButton { text: "查看"; Layout.fillWidth: true; Layout.preferredWidth: 1; onClicked: downloadApp.openLibraryItem(libraryCard.modelData.id) }
+                            ActionButton { text: "分享"; Layout.fillWidth: true; Layout.preferredWidth: 1; onClicked: downloadApp.shareLibraryItem(libraryCard.modelData.id) }
+                            ActionButton {
+                                text: libraryScroll.trash ? "还原" : "更多"; quiet: true; Layout.fillWidth: true; Layout.preferredWidth: 1
+                                objectName: "libraryTools_" + libraryCard.modelData.id
+                                enabled: !downloadApp.storageBusy
+                                onClicked: {
+                                    const ids = [libraryCard.modelData.id]
+                                    if (libraryScroll.trash) downloadApp.organize(ids, "trashed", "false")
+                                    else tools.show(ids)
+                                }
+                            }
                             Button {
                                 implicitWidth: 44; implicitHeight: 48; padding: 10
                                 Accessible.name: "删除作品"
-                                onClicked: { removeDialog.itemId = libraryCard.modelData.id; removeDialog.open() }
+                                enabled: !downloadApp.storageBusy
+                                onClicked: removeDialog.show([libraryCard.modelData.id])
                                 contentItem: LineIcon { kind: "trash" }
                                 background: Rectangle { color: parent.down ? window.disabledSurface : "transparent"; radius: 8 }
                             }
@@ -496,10 +869,182 @@ ApplicationWindow {
         }
     }
     Dialog {
+        id: tools
+        objectName: "workDialog"
+        property var ids: []
+        property var records: []
+        readonly property var first: records[0] || ({})
+        readonly property bool single: records.length === 1
+        readonly property bool audio: single && first.kind === "audio"
+        readonly property var operations: {
+            if (!records.length) return []
+            if (audio) return [["裁剪音频","trim"], ["格式转换","convert"]]
+            if (single && first.kind === "video") return [
+                ["裁剪视频","trim"], ["压缩视频","compress"], ["生成 GIF","gif"],
+                ["截取画面","snapshot"], ["去除声音","mute"], ["格式转换","convert"], ["提取内嵌字幕","extract_subtitles"]
+            ]
+            const count = kind => records.filter(row => row.kind === kind).length
+            if (count("video") === 1 && count("subtitle") === 1 && records.length === 2)
+                return [["合成带字幕的视频","embed_subtitles"]]
+            if (count("video") === records.length) return [["按选择顺序合并视频","merge"]]
+            if (count("audio") <= 1 && count("image") + count("gallery") + count("audio") === records.length)
+                return [["图片合成视频","slideshow"]]
+            return []
+        }
+        readonly property string operation: (operations[toolChoice.currentIndex] || [])[1] || ""
+        readonly property bool timed: ["trim","gif","snapshot"].indexOf(operation) !== -1
+        function show(selection) {
+            ids = selection.slice()
+            records = ids.map(id => downloadApp.libraryItems.find(row => row.id === id)).filter(Boolean)
+            if (!records.length) return
+            groupName.text = single ? first.group || "" : ""
+            tagText.text = single ? first.tags || "" : ""
+            startAt.text = "0"; endAt.text = ""
+            limit.text = "20"; slideDuration.text = "3"
+            toolChoice.currentIndex = 0
+            outputFormat.currentIndex = 0
+            toolScroll.contentItem.contentY = 0
+            open()
+        }
+        function save(field, value) {
+            downloadApp.organize(ids, field, value)
+            libraryScroll.clearSelection()
+            close()
+        }
+        function run() {
+            const spec = {op: operation, label: toolChoice.currentText}
+            if (timed) {
+                spec.start = startAt.text
+                if (operation !== "snapshot") spec.end = endAt.text
+            }
+            if (operation === "compress") spec["target-mb"] = limit.text
+            if (operation === "convert") spec.format = outputFormat.currentText
+            if (operation === "slideshow") spec.seconds = slideDuration.text
+            downloadApp.processLocal(ids, spec)
+            libraryScroll.clearSelection()
+            close()
+        }
+        modal: true; anchors.centerIn: Overlay.overlay
+        width: Math.min(window.width - 32, 430)
+        height: Math.max(160, Math.min(window.height - 92, toolBody.implicitHeight + 32))
+        padding: 16; spacing: 0
+        header: Item {}
+        standardButtons: Dialog.NoButton
+        background: OutlinedSurface { radius: 16 }
+        contentItem: ScrollView {
+            id: toolScroll
+            clip: true; contentWidth: availableWidth
+            ColumnLayout {
+                id: toolBody
+                width: toolScroll.availableWidth; spacing: 12
+                RowLayout {
+                    Layout.fillWidth: true
+                    Label {
+                        Layout.fillWidth: true; Layout.preferredWidth: 1
+                        text: tools.single ? window.singleLine(tools.first.title) || "作品" : "已选 " + tools.ids.length + " 项"
+                        Layout.minimumWidth: 0; maximumLineCount: 1; clip: true
+                        textFormat: Text.PlainText; elide: Text.ElideRight; font.weight: Font.DemiBold
+                    }
+                    ActionButton { quiet: true; text: "关闭"; onClicked: tools.close() }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    ActionButton {
+                        property bool saved: tools.records.every(row => row.favorite)
+                        text: saved ? "取消收藏" : "收藏"; Layout.fillWidth: true
+                        onClicked: tools.save("favorite", saved ? "false" : "true")
+                    }
+                    ActionButton {
+                        property bool saved: tools.records.every(row => row.pinned)
+                        text: saved ? "取消置顶" : "置顶"; Layout.fillWidth: true
+                        onClicked: tools.save("pinned", saved ? "false" : "true")
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    EditField { id: groupName; maximumLength: 128; Layout.fillWidth: true; Layout.preferredWidth: 1; placeholderText: "分类" }
+                    ActionButton { text: "设分类"; quiet: true; onClicked: tools.save("group",groupName.text) }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    EditField { id: tagText; maximumLength: 128; Layout.fillWidth: true; Layout.preferredWidth: 1; placeholderText: "标签" }
+                    ActionButton { text: "设标签"; quiet: true; onClicked: tools.save("tags",tagText.text) }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; visible: tools.single
+                    ActionButton {
+                        visible: tools.first.kind === "video"
+                        text: "导出 MP3"; Layout.fillWidth: true
+                        enabled: !downloadApp.busy
+                        onClicked: { downloadApp.extractLibraryAudio(tools.first.id); tools.close(); libraryScroll.clearSelection() }
+                    }
+                    ActionButton {
+                        visible: !!tools.first.source_url
+                        text: "重新选择素材"; Layout.fillWidth: true
+                        onClicked: {
+                            const source = tools.first.source_url
+                            downloadApp.page = 0
+                            downloadApp.link = source
+                            downloadApp.options = ({})
+                            window.showOptions = true; window.showTasks = false
+                            tools.close(); libraryScroll.clearSelection()
+                            if (!downloadApp.busy) downloadApp.inspect()
+                        }
+                    }
+                }
+                Label { visible: tools.operations.length > 0; text: "另存为新文件"; color: window.muted; font.pixelSize: 14 }
+                FormatSelect {
+                    id: toolChoice; objectName: "toolChoice"
+                    visible: tools.operations.length > 0
+                    Layout.fillWidth: true; model: tools.operations.map(pair => pair[0])
+                }
+                RowLayout {
+                    visible: tools.timed; Layout.fillWidth: true
+                    EditField {
+                        id: startAt; Layout.fillWidth: true; Layout.preferredWidth: 1
+                        placeholderText: "开始（秒）"; inputMethodHints: Qt.ImhFormattedNumbersOnly
+                    }
+                    EditField {
+                        id: endAt; visible: tools.operation !== "snapshot"; Layout.fillWidth: true; Layout.preferredWidth: 1
+                        placeholderText: "结束（秒）"; inputMethodHints: Qt.ImhFormattedNumbersOnly
+                    }
+                }
+                RowLayout {
+                    visible: tools.operation === "compress"; Layout.fillWidth: true
+                    Label { text: "目标大小（MB）" }
+                    EditField { id: limit; Layout.fillWidth: true; Layout.preferredWidth: 1; inputMethodHints: Qt.ImhFormattedNumbersOnly; placeholderText: "20" }
+                }
+                RowLayout {
+                    visible: tools.operation === "slideshow"; Layout.fillWidth: true
+                    Label { text: "每张图片（秒）" }
+                    EditField { id: slideDuration; Layout.fillWidth: true; Layout.preferredWidth: 1; inputMethodHints: Qt.ImhFormattedNumbersOnly; placeholderText: "3" }
+                }
+                FormatSelect {
+                    id: outputFormat
+                    visible: tools.operation === "convert"
+                    Layout.fillWidth: true
+                    model: tools.audio ? ["mp3","flac","wav","m4a"] : ["mp4","mkv","mov","webm"]
+                }
+                ActionButton {
+                    visible: tools.operations.length > 0
+                    text: "开始处理"; primary: true; Layout.fillWidth: true
+                    enabled: !!tools.operation && !downloadApp.busy
+                    onClicked: tools.run()
+                }
+            }
+        }
+    }
+    Dialog {
         id: removeDialog
         objectName: "removeDialog"
-        property string itemId: ""
-        title: "删除作品？"
+        property var ids: []
+        property bool permanent: false
+        function show(selection) {
+            ids = selection.slice()
+            permanent = libraryScroll.trash
+            open()
+        }
+        title: permanent ? "彻底删除 " + ids.length + " 项？" : "移入回收站？"
         modal: true; anchors.centerIn: Overlay.overlay
         width: Math.min(window.width - 32, 320)
         padding: 20; spacing: 0
@@ -512,7 +1057,8 @@ ApplicationWindow {
             wrapMode: Text.Wrap
         }
         contentItem: Label {
-            text: "将删除这个作品的本地文件。"; color: window.ink
+            text: removeDialog.permanent ? "将删除所选作品的本地文件，无法撤销。" :
+                  "所选作品会从作品库隐藏，文件仍保留在原位置，可从回收站还原。"; color: window.ink
             font.pixelSize: 16; wrapMode: Text.Wrap
         }
         footer: Item {
@@ -528,12 +1074,16 @@ ApplicationWindow {
                 }
                 ActionButton {
                     objectName: "removeConfirmButton"
-                    text: "删除"; primary: true; Layout.fillWidth: true; Layout.preferredWidth: 1
+                    text: removeDialog.permanent ? "删除" : "移入"; primary: true; Layout.fillWidth: true; Layout.preferredWidth: 1
                     onClicked: removeDialog.accept()
                 }
             }
         }
-        onAccepted: downloadApp.removeLibraryItem(itemId)
+        onAccepted: {
+            libraryScroll.clearSelection()
+            if (permanent) ids.forEach(id => downloadApp.removeLibraryItem(id))
+            else downloadApp.organize(ids, "trashed", "true")
+        }
     }
     ScrollView {
         id: settingsScroll
@@ -566,9 +1116,9 @@ ApplicationWindow {
                         Layout.fillWidth: true; spacing: 8
                         Label { text: "图片"; Layout.preferredWidth: 64 }
                         FormatSelect {
-                            Layout.fillWidth: true; model: ["PNG（默认）", "JPEG", "WebP"]
-                            currentIndex: ["png", "jpg", "webp"].indexOf(downloadApp.imageFormat)
-                            onActivated: downloadApp.imageFormat = ["png", "jpg", "webp"][currentIndex]
+                            Layout.fillWidth: true; model: ["PNG（默认）", "JPEG", "WebP", "原始格式"]
+                            currentIndex: ["png", "jpg", "webp", "original"].indexOf(downloadApp.imageFormat)
+                            onActivated: downloadApp.imageFormat = ["png", "jpg", "webp", "original"][currentIndex]
                         }
                     }
                     RowLayout {

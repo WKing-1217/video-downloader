@@ -21,6 +21,8 @@ import java.util.concurrent.*;
 public class DownloadService extends Service {
     private static volatile java.lang.Process process;
     private static volatile boolean canceled;
+    private static final java.util.concurrent.atomic.AtomicLong cancellation = new java.util.concurrent.atomic.AtomicLong();
+    static long generation() { return cancellation.get(); }
     private static volatile boolean active;
     private static final String CHANNEL="downloads";
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
@@ -39,6 +41,8 @@ public class DownloadService extends Service {
         startForeground(1,notification("正在准备下载…"));
         if (!running && intent!=null) {
             running=true; active=true; canceled=false;
+            // A pause may have arrived while Android was starting the service.
+            if (intent.hasExtra("generation") && intent.getLongExtra("generation",0)!=generation()) canceled=true;
             executor.execute(() -> runDownload(intent));
         }
         return START_NOT_STICKY;
@@ -95,6 +99,52 @@ public class DownloadService extends Service {
         if(files!=null) for(File file:files) file.delete();
         directory.delete();
     }
+    private static void addOptions(List<String> command,JSONObject options,String mode) throws JSONException {
+        if (options.optBoolean("inspect")) command.add("--inspect-post");
+        if ("audio".equals(mode)) {
+            Collections.addAll(command,"--audio-format",options.optString("audioFormat","mp3"));
+            return;
+        }
+        Collections.addAll(command,"--quality",String.valueOf(options.optInt("quality",0)),
+                "--asset-kind",options.optString("asset","all"),
+                "--subtitle",options.optString("subtitle","off"),
+                "--subtitle-lang",options.optString("lang","auto"));
+        if (options.optBoolean("fps")) command.add("--high-fps");
+        String indices=options.optString("indices");
+        if (!indices.isEmpty()) Collections.addAll(command,"--gallery-indices",indices);
+    }
+    private void addTool(List<String> command,JSONObject spec,File folder,File output) throws Exception {
+        String op=spec.getString("op");
+        Collections.addAll(command,"--local-tools","--op",op,"--output",output.getAbsolutePath());
+        for(String field:Arrays.asList("start","end","format","target-mb","seconds")) {
+            String value=spec.optString(field).trim();
+            if (!value.isEmpty()) Collections.addAll(command,"--"+field,value);
+        }
+        JSONArray assets=MediaLibrary.toolSources(this,spec.getJSONArray("ids"),op);
+        if (!folder.mkdirs()) throw new IOException("无法创建媒体工作区。");
+        ArrayList<String> sources=new ArrayList<>();
+        for(int n=0;n<assets.length();n++) {
+            JSONObject file=assets.getJSONObject(n);
+            String name=file.optString("display_name","media.bin");
+            int dot=name.lastIndexOf('.');
+            String ext=dot<0 ? ".bin":name.substring(dot);
+            if (!ext.matches("\\.[a-zA-Z0-9]{1,8}")) ext=".bin";
+            String base=(dot>0 ? name.substring(0,dot) : "媒体").replaceAll("[^\\p{L}\\p{N}_ -]","_").trim();
+            if (base.isEmpty()) base="媒体";
+            if (base.codePointCount(0,base.length())>32) base=base.substring(0,base.offsetByCodePoints(0,32));
+            File imported=new File(folder,n+"-"+base+ext);
+            try(InputStream in=getContentResolver().openInputStream(Uri.parse(file.getString("public_uri")));
+                OutputStream out=new FileOutputStream(imported)) {
+                if (in==null) throw new IOException("无法读取所选媒体。");
+                transfer(in,out);
+            }
+            String role=file.optString("role");
+            if (role.equals("music") || role.equals("subtitle"))
+                Collections.addAll(command,"--"+role,imported.getAbsolutePath());
+            else sources.add(imported.getAbsolutePath());
+        }
+        command.addAll(sources);
+    }
     private void runDownload(Intent job) {
         String text=job.getStringExtra("text");
         String mode=job.getStringExtra("mode");
@@ -102,13 +152,15 @@ public class DownloadService extends Service {
         File importedDirectory=null;
         boolean complete=false, errorReported=false;
         try {
+            if (canceled) return;
             String videoFormat=job.getStringExtra("video_format"), imageFormat=job.getStringExtra("image_format");
             int bitrate=job.getIntExtra("audio_bitrate",192);
+            JSONObject options=job.hasExtra("options") ? new JSONObject(job.getStringExtra("options")) : new JSONObject();
             if(videoFormat==null) videoFormat="mp4";
             if(imageFormat==null) imageFormat="png";
             if(!Arrays.asList("video","audio").contains(mode)
                     || !Arrays.asList("mp4","mkv","mov","webm").contains(videoFormat)
-                    || !Arrays.asList("png","jpg","webp").contains(imageFormat)
+                    || !Arrays.asList("png","jpg","webp","original").contains(imageFormat)
                     || !Arrays.asList(128,192,256,320).contains(bitrate)) throw new IOException("导出设置无效，请重新选择格式。");
             YoutubeDL.getInstance().init(this);
             FFmpeg.getInstance().init(this);
@@ -123,16 +175,22 @@ public class DownloadService extends Service {
             ArrayList<String> command=new ArrayList<>();
             command.add(libs+"/libpython.so");command.add(new File(engine,"android_bootstrap.py").getAbsolutePath());
             String sourceUri=job.getStringExtra("source_uri");
-            if(sourceUri!=null) {
+            boolean localTool=job.hasExtra("tool");
+            if(localTool) {
+                importedDirectory=new File(getCacheDir(),"tool-input-"+UUID.randomUUID());
+                addTool(command,new JSONObject(job.getStringExtra("tool")),importedDirectory,output);
+            } else if(sourceUri!=null) {
                 importedDirectory=new File(getCacheDir(),"audio-input-"+UUID.randomUUID());
                 String sourceName=job.getStringExtra("source_name");
                 File imported=importVideo(Uri.parse(sourceUri),sourceName==null ? "本地视频.mp4" : sourceName,importedDirectory);
                 command.add("--extract-audio");command.add(imported.getAbsolutePath());
+                if (job.hasExtra("audio_format")) Collections.addAll(command,"--audio-format",job.getStringExtra("audio_format"));
             } else {
                 if(text==null || text.trim().isEmpty()) throw new IOException("请提供作品链接或本地视频。");
                 command.add(text);command.add("--no-browser-cookies");command.add("--session-stdin");
+                addOptions(command,options,mode);
             }
-            Collections.addAll(command,"--mode",mode,"--video-format",videoFormat,"--image-format",imageFormat,"--audio-bitrate",String.valueOf(bitrate));
+            if (!localTool) Collections.addAll(command,"--mode",mode,"--video-format",videoFormat,"--image-format",imageFormat,"--audio-bitrate",String.valueOf(bitrate));
             ProcessBuilder builder=new ProcessBuilder(command);
             Map<String,String> env=builder.environment();
             env.put("LD_LIBRARY_PATH",libs+":"+new File(packages,"python/usr/lib")+":"+new File(packages,"ffmpeg/usr/lib"));
@@ -153,14 +211,11 @@ public class DownloadService extends Service {
                 // by domestic Douyin album endpoints, matching Windows routing.
                 env.put("VIDEO_DOWNLOADER_AUTO_PROXY","1");
             }
-            String platform=DownloadBridge.platformKey(text);
             File errors=new File(getCacheDir(),"worker-stderr.txt");builder.redirectError(errors);
             if(canceled) return;
             process=builder.start();
-            try(OutputStream stdin=process.getOutputStream()) {
-                if(sourceUri==null) stdin.write(DownloadBridge.session(platform).toString().getBytes(StandardCharsets.UTF_8));
-            }
-            try(BufferedReader reader=new BufferedReader(new InputStreamReader(process.getInputStream(),StandardCharsets.UTF_8))) {
+            try(OutputStream stdin=process.getOutputStream();
+                BufferedReader reader=new BufferedReader(new InputStreamReader(process.getInputStream(),StandardCharsets.UTF_8))) {
                 String line;
                 while((line=reader.readLine())!=null) {
                     if(canceled) break;
@@ -168,8 +223,27 @@ public class DownloadService extends Service {
                     try {event=new JSONObject(line);} catch(JSONException ignored) {continue;}
                     event.put("mode",mode);
                     String type=event.optString("event");
+                    if(type.equals("resolved")) {
+                        JSONObject existing=options.optBoolean("inspect") || options.optBoolean("force") ? null :
+                                MediaLibrary.findExport(this,event.optString("source_url"),options.optString("profile"));
+                        if (existing!=null) {
+                            existing.put("event","complete").put("reused",true).put("mode",mode);
+                            DownloadBridge.result=existing;DownloadBridge.results.put(mode,existing);
+                            complete=true;
+                            DownloadBridge.emit(existing.toString());
+                        } else {
+                            String site=DownloadBridge.platformKey(text);
+                            if (!site.equals(event.optString("platform"))) site="";
+                            stdin.write(DownloadBridge.session(site).toString().getBytes(StandardCharsets.UTF_8));
+                        }
+                        stdin.close();
+                        continue;
+                    }
+                    if(type.equals("preview")) complete=true;
                     if(type.equals("error")) errorReported=true;
                     if(type.equals("complete")) {
+                        event.put("profile",options.optString("profile"));
+                        if (localTool) event.put("title",job.getStringExtra("tool_title"));
                         getSystemService(NotificationManager.class).notify(1,notification("正在保存作品…"));
                         publish(event);
                         try { MediaLibrary.record(this,event); }
@@ -189,11 +263,12 @@ public class DownloadService extends Service {
                 }
             }
             int code=process.waitFor();
-            if(!canceled && !complete && !errorReported && code!=0) DownloadBridge.error(mode,"任务未完成，可查看日志或网页登录后重试。");
+            if(!canceled && !complete && !errorReported && code!=0) DownloadBridge.error(mode,"处理进程异常退出（"+code+"），请重试。");
             else if(!canceled && !complete && !errorReported) DownloadBridge.error(mode,"没有取得可验证的文件，请重试。");
         } catch(Exception e) {
             if(!canceled) DownloadBridge.error(mode,"处理失败："+e.getMessage());
         } finally {
+            if(process!=null && process.isAlive()) process.destroy();
             process=null;running=false;
             clearImported(importedDirectory);
             if(canceled && !complete) {
@@ -225,6 +300,12 @@ public class DownloadService extends Service {
                 folder+=new File(result.getString("path")).getName()+"/";
                 for(int n=0;n<assets.length();n++) pending.add(publishFile(assets.getJSONObject(n),folder));
             } else pending.add(publishFile(result,folder));
+            if (!result.optString("subtitle_path").isEmpty()) {
+                JSONObject sub=new JSONObject().put("path",result.getString("subtitle_path"))
+                    .put("kind","subtitle").put("title",result.optString("title")+" · 字幕");
+                pending.add(publishFile(sub,folder));
+                result.put("subtitle_file",sub);
+            }
             if(canceled) throw new InterruptedIOException("任务已取消");
             if(Build.VERSION.SDK_INT>=29) for(Uri uri:pending) {
                 if(canceled) throw new InterruptedIOException("任务已取消");
@@ -253,6 +334,15 @@ public class DownloadService extends Service {
         String ext=dot>=0 ? name.substring(dot+1).toLowerCase(Locale.ROOT) : "";
         String mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
         if(ext.equalsIgnoreCase("mp3")) mime="audio/mpeg";
+        else if(ext.equals("m4a")) mime="audio/mp4";
+        else if(ext.equals("opus")) mime="audio/opus";
+        else if(ext.equals("mka")) mime="audio/x-matroska";
+        else if(ext.equals("flac")) mime="audio/flac";
+        else if(ext.equals("srt")) mime="application/x-subrip";
+        else if(ext.equals("vtt")) mime="text/vtt";
+        else if(ext.equals("txt")) mime="text/plain";
+        else if(ext.equals("avif")) mime="image/avif";
+        else if(ext.equals("heic")) mime="image/heic";
         else if(ext.equals("mkv")) mime="video/x-matroska";
         else if(ext.equals("mov")) mime="video/quicktime";
         else if(ext.equals("webm")) mime="video/webm";
@@ -315,6 +405,7 @@ public class DownloadService extends Service {
             ArrayList<JSONObject> files=new ArrayList<>();
             if(assets!=null) for(int n=0;n<assets.length();n++) files.add(assets.getJSONObject(n));
             else files.add(result);
+            if (result.has("subtitle_file")) files.add(result.getJSONObject("subtitle_file"));
             for(JSONObject asset:files) {
                 String publicValue=asset.optString("public_uri");
                 if(publicValue.isEmpty() || !publicValue.startsWith("content://")) continue;
@@ -328,6 +419,7 @@ public class DownloadService extends Service {
         } catch(Exception ignored) { /* Public result remains valid if cleanup is temporarily blocked. */ }
     }
     public static void cancelDownload() {
+        cancellation.incrementAndGet();
         canceled=true;
         java.lang.Process p=process;
         if(p!=null) {

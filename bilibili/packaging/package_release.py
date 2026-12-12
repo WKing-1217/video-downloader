@@ -24,7 +24,7 @@ def source_files():
     paths = set()
     for path in (ROOT / "bilibili").iterdir():
         if path.is_file() and (path.suffix in {".py", ".bat", ".ps1"} or path.name in {
-                "README.md", "DESIGN.md", "UI_REVIEW.md", "STORAGE_REVIEW.md", "EXPORT_REVIEW.md", "SOCIAL_REVIEW.md", "V2_PLAN.md", "V2_DELIVERY.md", "requirements.txt", ".gitignore", "version.json"}):
+                "README.md", "REVIEW26.md", "DESIGN.md", "UI_REVIEW.md", "STORAGE_REVIEW.md", "EXPORT_REVIEW.md", "SOCIAL_REVIEW.md", "V2_PLAN.md", "V2_DELIVERY.md", "requirements.txt", ".gitignore", "version.json"}):
             paths.add(path)
     for folder in ("bilibili/assets", "bilibili/packaging", "android/package/src", "android/package/res"):
         paths.update(path for path in (ROOT / folder).rglob("*")
@@ -33,6 +33,8 @@ def source_files():
     # prototypes. Publish the reproducible checks rather than those local files.
     paths.update(path for path in (ROOT / "bilibili/qa").rglob("*")
                  if path.is_file() and path.suffix in {".py", ".md"} and "__pycache__" not in path.parts)
+    paths.update(path for path in (ROOT / "android/tests").rglob("*")
+                 if path.is_file() and (path.name == "CMakeLists.txt" or path.suffix in {".h", ".cpp", ".py", ".java"}))
     for path in (ROOT / "android").iterdir():
         if path.is_file() and (path.suffix in {".cpp", ".h", ".qml", ".py", ".md"}
                               or path.name in {"CMakeLists.txt", "LICENSE", ".gitignore"}):
@@ -76,7 +78,8 @@ def main():
         raise RuntimeError("APK version does not match version.json")
     with zipfile.ZipFile(android) as archive:
         engine = [name for name in archive.namelist() if name.startswith("assets/engine/")]
-        for required in ("bilibili_adapter.py", "media_export.py", "android_bootstrap.py"):
+        for required in ("bilibili_adapter.py", "media_export.py", "android_bootstrap.py", "platform_adapters.py",
+                         "download_options.py", "subtitle_export.py"):
             if not any(name.endswith("/" + required) for name in engine):
                 raise RuntimeError("APK is missing the latest shared download engine: " + required)
     if candidate != windows.resolve():

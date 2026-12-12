@@ -82,6 +82,13 @@ public final class MediaLibrary {
         // both representations one durable ID so deletion cannot reimport it.
         String identifier=UUID.randomUUID().toString();long savedAt=System.currentTimeMillis();
         JSONObject copy=new JSONObject(result.toString());copy.put("library_id",identifier).put("saved_at",savedAt);
+        if (copy.has("subtitle_file")) {
+            JSONObject sub = copy.getJSONObject("subtitle_file");
+            String subId = UUID.randomUUID().toString();
+            rows.put(sub.put("library_id",subId).put("saved_at",savedAt));
+            copy.remove("subtitle_file");
+            copy.put("subtitle_record",subId);
+        }
         rows.put(copy);save(c,rows);
         // Only mark the service result after the durable catalogue save; if it
         // fails, last-result remains eligible for legacy recovery.
@@ -147,10 +154,13 @@ public final class MediaLibrary {
                 MediaStore.MediaColumns.OWNER_PACKAGE_NAME+"=? AND "+MediaStore.Downloads.IS_PENDING+"=0",new String[]{c.getPackageName()},MediaStore.Downloads.DATE_ADDED+" DESC")) {
                 while(cursor!=null && cursor.moveToNext()) {
                     String uri=ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI,cursor.getLong(0)).toString();
-                    if(known.contains(uri)||!cursor.getString(4).startsWith("Download/视频下载器/"))continue;
+                    if(known.contains(uri)||cursor.isNull(4)||!cursor.getString(4).startsWith("Download/视频下载器/"))continue;
                     JSONObject item=new JSONObject().put("library_id",UUID.randomUUID().toString()).put("public_uri",uri).put("title",cursor.getString(1))
                         .put("display_name",cursor.getString(1)).put("mime",cursor.getString(2)).put("size",cursor.getLong(3));
-                    String mime=item.optString("mime");item.put("kind",mime.startsWith("audio/")?"audio":mime.startsWith("image/")?"image":"video");rows.put(item);known.add(uri);
+                    String mime=item.optString("mime");
+                    item.put("kind",mime.startsWith("audio/")?"audio":mime.startsWith("image/")?"image":
+                        mime.startsWith("text/")||"application/x-subrip".equals(mime)?"subtitle":"video");
+                    rows.put(item);known.add(uri);
                 }
             } catch(SecurityException ignored) { /* Old result remains usable; no read-all permission. */ }
         }
@@ -162,8 +172,17 @@ public final class MediaLibrary {
             recover(c);importEarlier(c);JSONArray list=new JSONArray();JSONArray rows=works(c);
             for(int n=rows.length()-1;n>=0;n--){JSONObject work=rows.getJSONObject(n);JSONArray a=assets(work);
                 String kind=work.optString("kind",work.optString("content_type","video"));
-                list.put(new JSONObject().put("id",work.getString("library_id")).put("title",work.optString("title",work.optString("display_name","作品")))
-                    .put("kind",kind).put("assetCount",a.length()).put("details",a.length()>1?a.length()+" 个文件":"audio".equals(kind)?"MP3":"image".equals(kind)?"图片":"视频"));}
+                String detail="gallery".equals(kind) ? a.length()+" 个文件" : "audio".equals(kind)?"音频":
+                        "image".equals(kind)?"图片":"subtitle".equals(kind)?"字幕":"视频";
+                String format=work.optString("format");
+                if (!format.isEmpty()) detail+=" · "+format.toUpperCase(Locale.ROOT);
+                if (work.optLong("size")>0) detail+=String.format(Locale.ROOT," · %.1f MB",work.optLong("size")/1048576.0);
+                JSONObject row=new JSONObject().put("id",work.getString("library_id")).put("title",work.optString("title",work.optString("display_name","作品")))
+                    .put("kind",kind).put("assetCount",a.length()).put("details",detail);
+                for(String field:Arrays.asList("favorite","pinned","trashed","group","tags","author","platform","source_url",
+                        "size","duration","height","width","saved_at","sha256"))
+                    if (work.has(field)) row.put(field,work.get(field));
+                list.put(row);}
             emit(new JSONObject().put("event","library").put("items",list).put("save_location",saveLocation()).put("storage_busy",isStorageBusy()));
         }catch(Exception e){notice("作品库："+e.getMessage());}});
     }
@@ -173,6 +192,111 @@ public final class MediaLibrary {
     }
     private static JSONObject find(Context c,String id) throws Exception {
         JSONArray rows=works(c);for(int n=0;n<rows.length();n++)if(rows.getJSONObject(n).optString("library_id").equals(id))return rows.getJSONObject(n);throw new IOException("作品记录不存在。");
+    }
+    private static final java.util.regex.Pattern DOUYIN_POST = java.util.regex.Pattern.compile(
+            "https://www\\.douyin\\.com/(?:note|slides|video)/([0-9]+)");
+
+    // Compare canonical links without rewriting the route used for later downloads.
+    static boolean sameExport(String canonical,String profile,String savedUrl,String savedProfile) {
+        if (profile.isEmpty() || canonical.isEmpty() || !profile.equals(savedProfile)) return false;
+        if (canonical.equals(savedUrl)) return true;
+        java.util.regex.Matcher requested=DOUYIN_POST.matcher(canonical);
+        if (!requested.matches()) return false;
+        java.util.regex.Matcher saved=DOUYIN_POST.matcher(savedUrl);
+        return saved.matches() && requested.group(1).equals(saved.group(1));
+    }
+    static JSONObject findExport(Context c,String canonical,String profile) {
+        if (profile.isEmpty() || canonical.isEmpty()) return null;
+        try {
+            JSONArray rows=works(c);
+            for (int n=rows.length()-1;n>=0;n--) {
+                JSONObject item=rows.getJSONObject(n);
+                if (item.optBoolean("trashed") || !sameExport(canonical,profile,
+                        item.optString("source_url"),item.optString("profile"))) continue;
+                JSONArray files=assets(item);
+                boolean complete=files.length()>0;
+                for (int i=0;complete && i<files.length();i++)
+                    complete=readable(c,files.getJSONObject(i).optString("public_uri"));
+                if (item.has("subtitle_record")) {
+                    JSONObject sub=find(c,item.getString("subtitle_record"));
+                    complete=complete && !sub.optBoolean("trashed") && readable(c,sub.optString("public_uri"));
+                }
+                if (complete) return item;
+            }
+        } catch(Exception ignored) { /* Unreadable records never block a fresh download. */ }
+        return null;
+    }
+    public static void organize(String ids,String action,String value) {
+        Context c=context();if(c==null)return;
+        IO.execute(()->{
+            try {
+                JSONArray input=new JSONArray(ids);
+                Set<String> chosen=new HashSet<>();
+                for(int i=0;i<input.length();i++) chosen.add(input.getString(i));
+                if (isStorageBusy()) throw new IOException("正在迁移文件，请稍后再试。");
+                synchronized (MediaLibrary.class) {
+                    JSONArray rows=works(c);
+                    for(int n=0;n<rows.length();n++) {
+                        JSONObject row=rows.getJSONObject(n);
+                        if(!chosen.contains(row.optString("library_id"))) continue;
+                        switch(action) {
+                            case "favorite": case "pinned": case "trashed":
+                                row.put(action,"true".equals(value));break;
+                            case "group": case "tags":
+                                if (value.length()>128) throw new IOException("名称过长。");
+                                row.put(action,value.trim());break;
+                            default:throw new IOException("没有这种整理方式。");
+                        }
+                    }
+                    save(c,rows);
+                }
+                requestSnapshot();
+            } catch(Exception e) {notice("整理失败："+e.getMessage());}
+        });
+    }
+    static JSONArray toolSources(Context c,JSONArray ids,String op) throws Exception {
+        JSONArray sources=new JSONArray();
+        boolean addedMusic=false;
+        for(int n=0;n<ids.length();n++) {
+            JSONObject row=find(c,ids.getString(n));
+            if (row.optBoolean("trashed")) throw new IOException("请先从回收站恢复作品。");
+            JSONArray files=assets(row);
+            for(int i=0;i<files.length();i++) {
+                JSONObject file=files.getJSONObject(i);
+                String mime=file.optString("mime");
+                String kind=file.optString("kind");
+                if ("slideshow".equals(op)) {
+                    if ("image".equals(kind) || mime.startsWith("image/")) sources.put(file);
+                    else if (!addedMusic && mime.startsWith("audio/")) {sources.put(file.put("role","music"));addedMusic=true;}
+                } else if ("embed_subtitles".equals(op) && "subtitle".equals(kind)) {
+                    sources.put(file.put("role","subtitle"));
+                } else if (mime.startsWith("video/") || (("trim".equals(op) || "convert".equals(op)) && mime.startsWith("audio/"))) {
+                    sources.put(file);
+                } else throw new IOException("所选作品不支持该操作。");
+            }
+        }
+        if (sources.length()==0) throw new IOException("未找到可用的媒体文件。");
+        return sources;
+    }
+    public static void processLocal(String ids,String options) {
+        Activity activity=DownloadBridge.activity;
+        if(activity==null) {DownloadBridge.error("video","请返回下载器。");return;}
+        IO.execute(()->{
+            try {
+                JSONArray selection=new JSONArray(ids);
+                JSONObject first=find(activity,selection.getString(0));
+                JSONObject spec=new JSONObject(options).put("ids",selection);
+                String title=spec.optString("label","导出")+" · "+first.optString("title","本地作品").replaceAll("\\s+"," ").trim();
+                activity.runOnUiThread(()->{
+                    try {
+                        if(DownloadService.isRunning() || isStorageBusy()) throw new IOException("请等待当前任务完成。");
+                        DownloadBridge.emit(new JSONObject().put("event","local_selected").put("mode","video").put("title",title).toString());
+                        activity.startForegroundService(new Intent(activity,DownloadService.class).putExtra("mode","video")
+                            .putExtra("tool",spec.toString()).putExtra("tool_title",title));
+                    } catch(Exception e) {DownloadBridge.error("video","未能开始处理："+e.getMessage());}
+                });
+            } catch(Exception e) {DownloadBridge.error("video","未能读取作品："+e.getMessage());}
+        });
     }
     private static void view(JSONObject a) throws Exception {
         Intent intent=new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(a.getString("public_uri")),a.optString("mime","video/*"));
@@ -202,15 +326,16 @@ public final class MediaLibrary {
         }catch(Exception e){notice(e.getMessage());}});
     }
     public static void extractAudio(String id,int bitrate) {
-        Activity activity=DownloadBridge.activity;if(activity==null)return;
+        Activity activity=DownloadBridge.activity;
+        if(activity==null){DownloadBridge.error("audio","请返回下载器。");return;}
         IO.execute(()->{try{JSONObject work=find(activity,id);JSONArray a=assets(work);for(int n=0;n<a.length();n++){JSONObject asset=a.getJSONObject(n);if(asset.optString("mime").startsWith("video/")){
             Uri uri=Uri.parse(asset.getString("public_uri"));String name=asset.optString("display_name","视频.mp4");activity.runOnUiThread(()->{
                 try{if(DownloadService.isRunning()||isStorageBusy())throw new IOException("请等待当前任务完成。");
                     DownloadBridge.emit(new JSONObject().put("event","local_selected").put("mode","audio").put("title",name).toString());
                     activity.startForegroundService(new Intent(activity,DownloadService.class).putExtra("mode","audio").putExtra("source_uri",uri.toString()).putExtra("source_name",name).putExtra("video_format","mp4").putExtra("image_format","png").putExtra("audio_bitrate",bitrate));
-                }catch(Exception e){notice(e.getMessage());}
+                }catch(Exception e){DownloadBridge.error("audio",e.getMessage());}
             });return;
-        }}notice("作品没有可提取的音轨视频。");}catch(Exception e){notice(e.getMessage());}});
+        }}DownloadBridge.error("audio","作品没有可提取的音轨视频。");}catch(Exception e){DownloadBridge.error("audio",e.getMessage());}});
     }
     private static void refreshCounts(JSONObject work,JSONArray members) throws Exception {
         int images=0,live=0,music=0;long bytes=0;
@@ -230,7 +355,13 @@ public final class MediaLibrary {
             for(int n=0;n<rows.length();n++){JSONObject w=rows.getJSONObject(n);if(!w.optString("library_id").equals(id)){next.put(w);continue;}
                 JSONArray a=assets(w),kept=new JSONArray();for(int k=0;k<a.length();k++){JSONObject asset=a.getJSONObject(k);if(selected>=0 && selected!=k){kept.put(asset);continue;}
                     if(!deleteUri(c,Uri.parse(asset.getString("public_uri")))){kept.put(asset);incomplete=true;}}
-                if(kept.length()>0){if(w.has("assets")){w.put("assets",kept);refreshCounts(w,kept);}next.put(w);}
+                if(kept.length()>0){
+                    if(w.has("assets")){
+                        if(kept.length()!=a.length())w.remove("profile"); // A partial album cannot satisfy a full re-download.
+                        w.put("assets",kept);refreshCounts(w,kept);
+                    }
+                    next.put(w);
+                }
             }
             save(c,next);
             if(incomplete)notice("部分文件无法删除，已保留记录，请检查文件权限后重试。");
@@ -277,6 +408,11 @@ public final class MediaLibrary {
                 if(out==null)throw new IOException("无法写入媒体文件。");before=copyHash(in,out);
             }
             if(!Arrays.equals(before,hash(c,uri)))throw new IOException("媒体复制校验失败。");
+            StringBuilder digest=new StringBuilder();
+            for(byte b:before)digest.append(String.format(Locale.ROOT,"%02x",b&0xff));
+            if (!asset.optString("sha256").isEmpty() && !digest.toString().equalsIgnoreCase(asset.optString("sha256")))
+                throw new IOException("媒体文件校验失败。");
+            asset.put("sha256",digest.toString());
         }catch(Exception e){deleteUri(c,uri);throw e;}asset.put("public_uri",uri.toString()).put("display_name",source.getName());return uri;
     }
     public static void chooseDirectory() {

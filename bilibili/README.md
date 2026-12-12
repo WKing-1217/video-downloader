@@ -1,6 +1,6 @@
-# 视频下载器 Windows v2.1.7
+# 视频下载器 Windows v2.6.0
 
-原生 Qt / PySide6 桌面应用，Windows 支持 Bilibili、抖音、X、Instagram 单视频与 YouTube / Shorts。自动选择当前权限下最高可用画质与音质，完成检查后入库。与 Android 1.0.10 共享抖音解析逻辑。图文接口未返回作品时，尝试从公开分享页读取同一作品的图片与配乐。实况视频继续使用图文接口提供的原始信息。
+[正式版安装包](https://github.com/WKing-1217/video-downloader/releases/tag/v2.6.0) 可直接覆盖升级。开发时可使用 [preview-2.6.bat](preview-2.6.bat) 隔离配置和作品。Android 对应 1.1.0。新增批量任务、图文选取、作品整理、回收站、本地编辑、字幕和签名解析内核。详见 [2.6 体验与验证说明](REVIEW26.md)。
 
 v2.1.4 新增 MP3 提取与导出格式设置。双击“预览MP3与格式.bat”可使用隔离的设置与示例文件检查界面。功能与验收记录见 [MP3 与导出格式](EXPORT_REVIEW.md)。
 
@@ -80,4 +80,4 @@ B 站样例 BV1yUFPzKEC7 在独立 EXE 里实测：294.785 秒、1920×1080、AV
 
 Windows 安装包内置 Node.js 与匹配的 yt-dlp-ejs 脚本，无需另装 JavaScript 环境；源码运行使用 `yt-dlp[default]` 与 Node.js 22+（或 Deno），本地 Node 可放在 `bilibili/tools/node.exe`，也可加入 PATH。Windows 下载尊重系统代理；网页登录与浏览器读取继续按站点隔离。
 
-Instagram 公开响应有时省略时长，下载传输完成后读取实际媒体时长并完整解码，验证后再导出。平台明确返回无音轨的视频可保存为无声视频，完成状态会说明；不伪造音轨，无音轨不能提取 MP3。双击“预览INS与YouTube.bat”可打开隔离的本地候选程序。提供的两条链接实际导出结果见 [新增平台验收](SOCIAL_REVIEW.md)。Android 现有 APK 未加入这两个平台，不沿用 Windows 验收结论。
+Instagram 公开响应有时省略时长，下载传输完成后读取实际媒体时长并完整解码，验证后再导出。平台明确返回无音轨的视频可保存为无声视频，完成状态会说明；不伪造音轨，无音轨不能提取 MP3。双击“预览INS与YouTube.bat”可打开隔离的本地候选程序。提供的两条链接实际导出结果见 [新增平台验收](SOCIAL_REVIEW.md)。Android 已接入这两个平台，当前支持范围见 [2.6 使用指南](REVIEW26.md)。

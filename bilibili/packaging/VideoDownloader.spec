@@ -16,7 +16,8 @@ def keep_runtime(entry):
 excludes = ['PyQt5', 'PyQt6', 'PySide2', 'tkinter', 'matplotlib', 'pandas', 'scipy',
             'numpy', 'torch', 'tensorflow', 'IPython', 'jupyter', 'pytest', 'notebook']
 assets = [(str(root / 'assets'), 'assets'), (str(root / 'packaging/THIRD_PARTY.txt'), '.'),
-          (str(root / 'packaging/licenses'), 'licenses'), (str(root / 'version.json'), '.')]
+          (str(root / 'packaging/licenses'), 'licenses'), (str(root / 'version.json'), '.'),
+          (str(root / 'packaging/engine-keys.json'), 'packaging')]
 tools = [(shutil.which(name), 'tools') for name in ('ffmpeg', 'ffprobe')]
 node = root / 'tools/node.exe'
 node = str(node) if node.is_file() else shutil.which('node')
@@ -38,8 +39,8 @@ agent_exe = EXE(PYZ(agent.pure), agent.scripts, agent.binaries, agent.datas, [],
 gui = Analysis([str(root / 'app.py')], pathex=[str(root)], binaries=tools + codecs, datas=assets,
                hiddenimports=['PySide6.QtWebEngineWidgets', 'PySide6.QtWebEngineCore'],
                excludes=excludes, noarchive=False)
-worker = Analysis([str(root / 'downloader.py')], pathex=[str(root)], excludes=excludes,
-                  hiddenimports=['yt_dlp.extractor.lazy_extractors', 'yt_dlp_ejs.yt.solver'],
+worker = Analysis([str(root / 'engine_runner.py')], pathex=[str(root)], excludes=excludes,
+                  hiddenimports=['downloader', 'yt_dlp.extractor.lazy_extractors', 'yt_dlp_ejs.yt.solver'],
                   datas=ejs_data, noarchive=False)
 gui.binaries = [entry for entry in gui.binaries if keep_runtime(entry)]
 worker.binaries = [entry for entry in worker.binaries if keep_runtime(entry)]

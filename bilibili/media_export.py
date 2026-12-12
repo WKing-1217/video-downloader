@@ -17,6 +17,8 @@ from runtime_paths import configure_tools, tool
 
 VIDEO_FORMATS = ("mp4", "mkv", "mov", "webm")
 IMAGE_FORMATS = ("png", "jpg", "webp")
+EXPORT_IMAGE_FORMATS = (*IMAGE_FORMATS, "original")
+AUDIO_FORMATS = ("mp3", "original", "aac", "flac")
 AUDIO_BITRATES = (128, 192, 256, 320)
 DEFAULT_AUDIO_BITRATE = 192
 
@@ -27,13 +29,16 @@ def require_tools():
         raise ValueError("缺少 FFmpeg，请先运行“安装依赖.bat”。")
 
 
-def validate_options(mode="video", video_format="mp4", image_format="png", audio_bitrate=192):
+def validate_options(mode="video", video_format="mp4", image_format="png", audio_bitrate=192,
+                     audio_format="mp3"):
     if mode not in {"video", "audio"}:
         raise ValueError("请选择下载作品或提取 MP3。")
     if video_format not in VIDEO_FORMATS:
         raise ValueError("不支持的视频格式，请选择 MP4、MKV、MOV 或 WebM。")
-    if image_format not in IMAGE_FORMATS:
-        raise ValueError("不支持的图片格式，请选择 PNG、JPG 或 WebP。")
+    if image_format not in EXPORT_IMAGE_FORMATS:
+        raise ValueError("不支持的图片格式，请选择原始格式、PNG、JPG 或 WebP。")
+    if audio_format not in AUDIO_FORMATS:
+        raise ValueError("不支持的音频格式，请选择原始音轨、MP3、AAC 或 FLAC。")
     if audio_bitrate not in AUDIO_BITRATES:
         raise ValueError("MP3 音质请选择 128、192、256 或 320 kbps。")
 
@@ -140,28 +145,43 @@ def _filename(source, title, suffix):
     return name + "." + suffix
 
 
-def extract_audio(source, output, *, bitrate=192, title=None, progress=None):
-    validate_options(audio_bitrate=bitrate)
+def _audio_target(codec, audio_format, bitrate):
+    if audio_format == "original":
+        # Copy the elementary stream, even when the site only offers a muxed video.
+        suffix = {"aac": "m4a", "alac": "m4a", "mp3": "mp3", "opus": "opus",
+                  "flac": "flac", "vorbis": "ogg"}.get(codec, "mka")
+        return suffix, ["-c:a", "copy"]
+    if audio_format == "flac":
+        return "flac", ["-c:a", "flac"]
+    encoder, suffix = ("aac", "m4a") if audio_format == "aac" else ("libmp3lame", "mp3")
+    return suffix, ["-c:a", encoder, "-b:a", f"{bitrate}k"]
+
+
+def extract_audio(source, output, *, bitrate=192, title=None, progress=None, audio_format="mp3"):
+    validate_options(audio_bitrate=bitrate, audio_format=audio_format)
     require_tools()
     source, output = Path(source), Path(output)
     if not source.is_file():
         raise ValueError("原视频文件已移动或删除，请重新选择。")
     probe = probe_media(source)
     expected = _duration(probe)
-    verify_audio(source, expected, probe)
+    original = verify_audio(source, expected, probe)
+    suffix, encoder = _audio_target(original["audio_codec"], audio_format, bitrate)
     output.mkdir(parents=True, exist_ok=True)
     if progress:
-        progress("正在提取 MP3 音轨…")
+        progress("正在提取原始音轨…" if audio_format == "original" else f"正在提取 {audio_format.upper()} 音轨…")
     with tempfile.TemporaryDirectory(prefix=".export-", dir=output) as folder:
-        staged = Path(folder) / "audio.mp3"
+        staged = Path(folder) / ("audio." + suffix)
         _run([tool("ffmpeg"), "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-i", str(source),
-              "-map", "0:a:0", "-vn", "-sn", "-dn", "-c:a", "libmp3lame", "-b:a", f"{bitrate}k",
+              "-map", "0:a:0", "-vn", "-sn", "-dn", *encoder,
               "-map_metadata", "-1", "-y", str(staged)])
         result = verify_audio(staged, expected)
+        if audio_format == "original" and result["audio_codec"] != original["audio_codec"]:
+            raise ValueError("音轨编码发生变化，未能保留原始音轨。")
         full_decode(staged)
-        final = publish_unique(staged, output / _filename(source, title, "mp3"))
+        final = publish_unique(staged, output / _filename(source, title, suffix))
     result.update(path=str(final.resolve()), title=title or source.stem, source_path=str(source.resolve()),
-                  format="mp3", expected_duration=expected, full_decode=True)
+                  format=suffix, audio_format=audio_format, expected_duration=expected, full_decode=True)
     return result
 
 
@@ -210,6 +230,16 @@ def export_image(source, output, *, image_format="png", title=None):
     original_video = next((s for s in original.get("streams", []) if s.get("codec_type") == "video"), None)
     if not original_video:
         raise ValueError("原文件没有可导出的图片。")
+    keep_original = image_format == "original"
+    if keep_original:
+        image_format = {"mjpeg": "jpg", "png": "png", "webp": "webp", "gif": "gif",
+                        "av1": "avif", "hevc": "heic", "bmp": "bmp"}.get(original_video.get("codec_name"))
+        container = original.get("format", {}).get("format_name", "")
+        brands = original.get("format", {}).get("tags", {}).get("major_brand", "")
+        if (not image_format or (image_format in ("avif", "heic")
+                and brands not in ("avif", "avis", "heic", "heix", "mif1", "msf1")
+                and not container.startswith(("avif", "heic")))):
+            raise ValueError("无法确认原始图片格式，请选择 PNG、JPG 或 WebP。")
     output.mkdir(parents=True, exist_ok=True)
     arguments = [tool("ffmpeg"), "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-i", str(source),
                  "-map", "0:v:0", "-frames:v", "1", "-an", "-map_metadata", "-1"]
@@ -219,7 +249,10 @@ def export_image(source, output, *, image_format="png", title=None):
         arguments += ["-lossless", "1"]
     with tempfile.TemporaryDirectory(prefix=".export-", dir=output) as folder:
         staged = Path(folder) / ("image." + image_format)
-        _run([*arguments, "-y", str(staged)])
+        if keep_original:
+            shutil.copyfile(source, staged)
+        else:
+            _run([*arguments, "-y", str(staged)])
         probe = probe_media(staged)
         video = next((s for s in probe.get("streams", []) if s.get("codec_type") == "video"), None)
         if not video or not video.get("width") or not video.get("height"):

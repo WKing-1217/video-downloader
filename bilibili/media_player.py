@@ -22,17 +22,16 @@ if os.name == "nt":
     except OSError:
         pass  # The player reports the actual backend error and offers external playback.
 
-from PySide6.QtCore import Qt, QUrl, Signal, QSize
-from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPixmap, QShortcut, QTransform
+from PySide6.QtCore import QEvent, QProcess, QTimer, Qt, QUrl, Signal, QSize
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QMovie, QPainter, QPixmap, QShortcut, QTransform
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSlider, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
+                               QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget)
 
-from media_library import gallery_assets
+from media_library import AUDIO_EXTENSIONS, gallery_assets
+from runtime_paths import tool
 from ui_theme import COLORS, METRICS, SPACE, icon
 from ui_widgets import ElidedLabel, clock_text, text_label
-
-
-AUDIO_EXTENSIONS = frozenset({".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".wma"})
 
 
 class VideoSurface(QWidget):
@@ -248,6 +247,9 @@ class GalleryDialog(MediaWindow):
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.item = item
         self.media = None
+        self.decode = None
+        self.movie = None
+        self.current_image = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(SPACE["xl"], SPACE["xl"], SPACE["xl"], SPACE["xl"])
         layout.setSpacing(SPACE["lg"])
@@ -267,7 +269,20 @@ class GalleryDialog(MediaWindow):
         self.preview = QLabel()
         self.preview.setObjectName("galleryPreview")
         self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.preview.setMinimumSize(320, 260)
+        self.preview.installEventFilter(self)
+        self.live = VideoSurface(self.preview)
+        self.live.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.live.hide()
+        self.live_player = QMediaPlayer(self)
+        self.live_player.setVideoSink(self.live.sink)
+        self.live_player.setLoops(QMediaPlayer.Infinite)
+        self.live_file = None
+        self.hold = QTimer(self)
+        self.hold.setSingleShot(True)
+        self.hold.setInterval(300)
+        self.hold.timeout.connect(self.play_live)
         layout.addWidget(self.preview, 1)
         self.list = QListWidget()
         self.list.setObjectName("assetList")
@@ -279,6 +294,13 @@ class GalleryDialog(MediaWindow):
         self.delete_asset_button = QPushButton(icon("trash", COLORS["text"]), "删除图片")
         self.delete_asset_button.clicked.connect(self.request_asset_delete)
         actions.addWidget(self.delete_asset_button)
+        self.slides = QTimer(self)
+        self.slides.setInterval(3000)
+        self.slides.timeout.connect(self.next_image)
+        self.slide_button = QPushButton("轮播")
+        self.slide_button.setCheckable(True)
+        self.slide_button.toggled.connect(self.toggle_slides)
+        actions.addWidget(self.slide_button)
         actions.addStretch()
         self.open_button = QPushButton("在软件内播放选中媒体")
         self.open_button.setObjectName("primary")
@@ -289,12 +311,14 @@ class GalleryDialog(MediaWindow):
         QShortcut(QKeySequence(Qt.Key_Delete), self, activated=self.request_asset_delete)
 
     def update_item(self, item):
+        self.slide_button.setChecked(False)
         self.item = item
         previous = max(0, self.list.currentRow())
         self.assets = gallery_assets(item["path"], json.loads(item["metadata"]))
         counts = {kind: sum(asset["kind"] == kind for asset in self.assets) for kind in ("image", "live_photo", "music")}
         self.summary.setText(" · ".join(f"{counts[kind]} {unit}" for kind, unit in
                                       (("image", "张图片"), ("live_photo", "段实况"), ("music", "首配乐")) if counts[kind]))
+        self.slide_button.setVisible(counts["image"] > 1)
         kinds = {"image": "图片", "live_photo": "实况视频", "music": "配乐"}
         counters = {}
         self.list.clear()
@@ -307,11 +331,14 @@ class GalleryDialog(MediaWindow):
         self.list.setCurrentRow(min(previous, len(self.assets) - 1))
 
     def request_asset_delete(self):
+        self.slide_button.setChecked(False)
         index = self.list.currentRow()
         if 0 <= index < len(self.assets):
             self.asset_delete_requested.emit(self.item, self.assets[index])
 
     def release_selected_media(self):
+        self.slide_button.setChecked(False)
+        self.reset_preview()
         if self.media:
             try:
                 self.media.close()
@@ -320,7 +347,111 @@ class GalleryDialog(MediaWindow):
             self.media = None
         self.preview.clear()
 
+    def toggle_slides(self, enabled):
+        self.slide_button.setText("暂停轮播" if enabled else "轮播")
+        if enabled:
+            current = self.list.currentRow()
+            if current < 0 or self.assets[current]["kind"] != "image":
+                self.next_image()
+            self.slides.start()
+        else:
+            self.slides.stop()
+
+    def next_image(self):
+        current = self.list.currentRow()
+        for offset in range(1, len(self.assets) + 1):
+            index = (current + offset) % len(self.assets)
+            if self.assets[index]["kind"] == "image":
+                self.list.setCurrentRow(index)
+                return
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "preview", None):
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton and self.live_file:
+                self.slide_button.setChecked(False)
+                self.hold.start()
+                return True
+            if event.type() in (QEvent.MouseButtonRelease, QEvent.Leave, QEvent.Hide) and hasattr(self, "hold"):
+                self.stop_live()
+        return super().eventFilter(watched, event)
+
+    def play_live(self):
+        if self.live_file and self.live_file.is_file():
+            self.live.setGeometry(self.preview.rect())
+            self.live.show()
+            self.live_player.setSource(QUrl.fromLocalFile(str(self.live_file)))
+            self.live_player.play()
+
+    def stop_live(self):
+        self.hold.stop()
+        self.live_player.stop()
+        self.live_player.setSource(QUrl())
+        self.live.hide()
+        self.live.image = None
+
+    def reset_preview(self):
+        self.stop_live()
+        self.live_file = None
+        self.preview.setToolTip("")
+        if self.movie is not None:
+            self.movie.stop()
+            self.movie.deleteLater()
+            self.movie = None
+        if self.decode is not None:
+            previous, self.decode = self.decode, None
+            previous.kill()
+        self.current_image = None
+        self.preview.clear()
+
+    def show_image(self, path, asset):
+        index = asset.get("index")
+        for companion in self.assets:
+            if companion["kind"] != "live_photo":
+                continue
+            clip = Path(companion["path"])
+            if (index and companion.get("index") == index or
+                    not index and path.stem.split("_")[0] == clip.stem.split("_")[0]):
+                self.live_file = clip
+                self.preview.setToolTip("按住预览实况")
+                break
+        if path.suffix.lower() == ".gif":
+            self.movie = QMovie(str(path), parent=self)
+            if self.movie.isValid():
+                self.preview.setMovie(self.movie)
+                self.movie.start()
+                self.fit_image()
+                return
+        self.current_image = QPixmap(str(path))
+        if not self.current_image.isNull():
+            self.fit_image()
+            return
+        # Qt's standard Windows plugins do not include AVIF or HEIC.
+        self.preview.setText("正在读取图片…")
+        process = self.decode = QProcess(self)
+
+        def complete(*_):
+            if process is self.decode:
+                self.decode = None
+                self.current_image = QPixmap()
+                if self.current_image.loadFromData(process.readAllStandardOutput(), "PNG"):
+                    self.fit_image()
+                else:
+                    self.preview.setText("无法读取此图片。")
+            process.deleteLater()
+
+        process.finished.connect(complete)
+        process.errorOccurred.connect(lambda error: complete() if error == QProcess.FailedToStart else None)
+        process.start(tool("ffmpeg"), ["-v", "error", "-nostdin", "-i", str(path), "-frames:v", "1",
+                                       "-vf", "scale=min(2560\\,iw):-1", "-f", "image2pipe", "-c:v", "png", "-"])
+
+    def fit_image(self):
+        if self.movie and self.movie.isValid():
+            self.movie.setScaledSize(self.movie.frameRect().size().scaled(self.preview.size(), Qt.KeepAspectRatio))
+        elif self.current_image and not self.current_image.isNull():
+            self.preview.setPixmap(self.current_image.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
     def select(self, index):
+        self.reset_preview()
         if not 0 <= index < len(self.assets):
             return
         asset = self.assets[index]
@@ -328,9 +459,10 @@ class GalleryDialog(MediaWindow):
         self.delete_asset_button.setText("删除" + kind)
         path = Path(asset["path"])
         if asset["kind"] == "image" and path.is_file():
-            self.preview.setPixmap(QPixmap(str(path)).scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.show_image(path, asset)
             self.open_button.hide()
         else:
+            self.slide_button.setChecked(False)
             self.preview.setPixmap(QPixmap())
             self.preview.setText("点击下方按钮播放实况视频或配乐。" if path.is_file() else "文件已被移动或删除。")
             self.open_button.setText("使用默认播放器播放" if asset["kind"] == "music" or path.suffix.casefold() in AUDIO_EXTENSIONS
@@ -363,4 +495,5 @@ class GalleryDialog(MediaWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "list"):
-            self.select(self.list.currentRow())
+            self.fit_image()
+            self.live.setGeometry(self.preview.rect())

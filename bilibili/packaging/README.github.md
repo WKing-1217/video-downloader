@@ -1,6 +1,6 @@
 # 视频下载器
 
-Windows 2.1.7 和 Android 1.0.10 修复部分抖音图文无法读取的问题。常规接口缺少作品详情时，下载器会尝试从公开分享页读取同一作品的静态图片和配乐。两端支持 MP3 提取和导出格式设置。完成校验后保存，新导出只保留媒体文件。
+Windows 2.6.0 与 Android 1.1.0 支持批量添加、恢复任务、选取图文与实况、收藏整理、本地编辑和字幕导出。Windows 支持可选的离线语音识别与独立更新解析内核。使用说明和限制请见 [2.6 功能说明](bilibili/REVIEW26.md)。
 
 ## 下载
 
@@ -54,14 +54,11 @@ Android 的“下载更新”在软件内显示进度，支持取消、重试和
 
 桌面推荐标准 CPython 3.12 x64，安装 bilibili/requirements.txt、PyInstaller，准备 FFmpeg 与 Inno Setup 6 后执行 bilibili/packaging/build_windows.ps1。版本与发布仓库在 bilibili/version.json。
 
-Windows 源码验证包含 120 项单元检查、32 项下载内核冒烟、27 项 MP3 流程、26 项原界面流程，以及 100% / 150% 各 47 项界面检查。独立 EXE 另通过 47 项实际检查，安装及独立更新助手验证保留视频、设置、登录资料与历史记录。Android 已通过 x86_64 模拟器的真实文件选择、前台服务提取、系统媒体保存、11 项格式/码率组合、设置重启保留及取消检查；APK 包含 ARM64 与 x86_64，签名与旧版一致。成品验收和具体边界见本次发布验收。
+本次发布通过 263 项自动化回归测试、32 项内核冒烟测试及 55 项 Windows 打包程序检查。安卓已在 Android 11 x86_64 模拟器上验证覆盖升级、图文下载与配乐保存。详细范围与已知限制见[发布验收](docs/validation.md)。
 
-本版的图文下载验证见[发布验收](docs/validation.md)。此前的 Bilibili 公开链接测试被站点 HTTP 412 拒绝。Android ARM 实机、Windows 10 实机、双屏热切换和长期大规模媒体库压力测试尚未覆盖。
+## Instagram 与 YouTube
 
-
-## Instagram 与 YouTube（Windows 2.1.5）
-
-新增 Instagram Reel/单视频帖子、YouTube 普通视频/Shorts/youtu.be 单条链接识别；沿用原下载队列、取消、重试、MP4/MP3 导出及视频库。分享追踪参数会清除，同一视频不同链接去重。频道、播放列表、直播和 Instagram 图片/轮播尚不在本次验收范围。
+Instagram 支持单视频和纯图片轮播，暂不支持混合轮播。YouTube 支持普通视频、Shorts 和 youtu.be 单条链接。粘贴公开播放列表可在预览中选择前 100 项中的可用视频。
 
 Windows 安装包内置 Node.js 与匹配的 yt-dlp-ejs 脚本，无需另装 JavaScript 环境；源码运行使用 `yt-dlp[default]` 与 Node.js 22+（或 Deno），本地 Node 可放在 `bilibili/tools/node.exe`，也可加入 PATH。Windows 下载尊重系统代理；网页登录与浏览器读取继续按站点隔离。
 

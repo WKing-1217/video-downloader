@@ -97,12 +97,12 @@ def verify_export(app, window, report_path):
                     return
                 fixture["settings"] = settings
                 fixture["scroll"] = settings.findChild(QScrollArea)
-                check("all_settings_combos_ignore_wheel", len(settings.findChildren(QComboBox)) == 5
+                check("all_settings_combos_ignore_wheel", len(settings.findChildren(QComboBox)) == 7
                       and all(isinstance(combo, NoWheelComboBox) for combo in settings.findChildren(QComboBox)))
                 check("library_sort_ignores_wheel", isinstance(window.library.sort, NoWheelComboBox))
                 if settings.source.count() == 1:
                     settings.source.addItem("隔离验收来源", "qa:source")
-                for name in ("video_format", "image_format", "audio_bitrate", "source", "platform"):
+                for name in ("video_format", "image_format", "audio_bitrate", "quality", "parallel", "source", "platform"):
                     combo = getattr(settings, name)
                     combo.setCurrentIndex(1)
                     for focused in (False, True):
@@ -163,7 +163,8 @@ def verify_export(app, window, report_path):
                 probe = probe_media(audio)
                 stream = next(s for s in probe["streams"] if s["codec_type"] == "audio")
                 check("mp3_codec_and_bitrate", stream["codec_name"] == "mp3" and int(stream["bit_rate"]) == 192000)
-                check("full_duration_preserved", abs(float(probe["format"]["duration"]) - 6) < .3)
+                duration = float(probe_media(fixture["video"])["format"]["duration"])
+                check("full_duration_preserved", duration > 0 and abs(float(probe["format"]["duration"]) - duration) < .3)
                 full_decode(audio)
                 check("mp3_fully_decodes", True)
                 check("audio_catalogued", window.store.get(result["library_id"])["kind"] == "audio")
