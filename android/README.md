@@ -1,4 +1,6 @@
-# 视频下载器 Android 1.0.9 / Qt Quick
+# 视频下载器 Android 1.0.10 / Qt Quick
+
+1.0.10 修复部分抖音图文无法解析的问题。常规接口缺少这条作品时，尝试从公开分享页读取同一作品的静态图片和配乐，支持单独提取 MP3。实况信息不完整时会提示重试。
 
 安装 `release/VideoDownloader-Android.apk`，支持 Android 10 及以上的 ARM64 手机，并包含 x86_64 运行库。主界面由 Qt 6.11 / Qt Quick 构建，使用同一套 Bilibili、抖音、X、Instagram、YouTube 下载核心。无需在手机另装 Python、Qt 或 FFmpeg。
 

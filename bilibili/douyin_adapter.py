@@ -6,7 +6,9 @@ Media conversion/format handling remain provided by the installed yt-dlp.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 import subprocess
+import time
 
 from yt_dlp.extractor.tiktok import DouyinIE as UpstreamDouyinIE
 from yt_dlp.utils import ExtractorError
@@ -27,6 +29,77 @@ def find_requested_video(data, video_id):
         if isinstance(item, dict) and str(item.get("aweme_id")) == str(video_id):
             return item
     return None
+
+
+def share_note_detail(webpage, video_id):
+    """Return the exact note, {} for a retryable page shell, or None on failure."""
+    marker = re.search(r'\bwindow\._ROUTER_DATA\s*=\s*', webpage or '')
+    if not marker:
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(webpage, marker.end())
+        page = data['loaderData']['note_(id)/page']
+    except (ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(page, dict) or str(page.get('itemId')) != video_id or data.get('errors'):
+        return None
+    if 'videoInfoRes' not in page:
+        return {}
+    info = page['videoInfoRes']
+    if (not isinstance(info, dict) or info.get('status_code') != 0
+            or not isinstance(info.get('item_list'), list)):
+        return None
+    for item in info['item_list']:
+        if isinstance(item, dict) and str(item.get('aweme_id')) == video_id:
+            risk = item.get('risk_infos') or {}
+            if isinstance(risk, dict) and not risk.get('reflow_unplayable'):
+                return item
+    return None
+
+
+def share_note_gallery(item):
+    # The share page can omit LivePhoto clips even for a mixed album. Only
+    # accept the known still-image variant here. Never infer a clip from a cover.
+    images = item.get('images')
+    if not isinstance(images, list) or not images:
+        return None
+    photos = []
+    for image in images:
+        if (not isinstance(image, dict) or not str(image.get('uri')).startswith('tos-cn-i-')
+                or image.get('clip_type') == 3 or image.get('video') or image.get('video_play_addr')):
+            raise ExtractorError('分享页无法确认图文是否包含完整实况，请稍后重试。', expected=True)
+        urls = image.get('url_list')
+        if not isinstance(urls, list):
+            return None
+        urls = [url for url in urls if isinstance(url, str)
+                and re.match(r'https://[\w.-]+\.douyinpic\.com/', url)]
+        if not urls:
+            return None
+        photos.append(dict(uri=image['uri'], url_list=urls, width=image.get('width'), height=image.get('height')))
+
+    music = item.get('music') or {}
+    if not isinstance(music, dict):
+        return None
+    # Some notes use video.play_addr.uri for the MP3, while url_list points
+    # at a video player. Keep the declared duration for full export validation.
+    if music.get('play_url'):
+        play_url = music['play_url']
+        urls = play_url.get('url_list') if isinstance(play_url, dict) else [play_url]
+        if not isinstance(urls, list):
+            return None
+        urls = [url for url in urls if isinstance(url, str)
+                and re.match(r'https://[\w.-]+\.douyinstatic\.com/', url)]
+        if not urls:
+            return None
+        music = dict(music, play_url={'url_list': urls})
+    elif music.get('duration') and not music.get('offline_desc'):
+        video = item.get('video')
+        address = video.get('play_addr') if isinstance(video, dict) else None
+        uri = address.get('uri') if isinstance(address, dict) else None
+        if isinstance(uri, str) and re.fullmatch(
+                r'https://[\w.-]+\.douyinstatic\.com/obj/ies-music/\d+\.mp3(?:\?[^#]*)?', uri):
+            music = dict(music, play_url={'url_list': [uri]})
+    return gallery_info(dict(aweme_id=item['aweme_id'], desc=item.get('desc'), images=photos, music=music))
 
 
 def probe_audio(fmt, duration):
@@ -130,13 +203,31 @@ class DouyinIE(UpstreamDouyinIE):
                     return result
         return None
 
+    def _share_gallery(self, video_id):
+        url = f'https://www.iesdouyin.com/share/note/{video_id}/'
+        proxies = gallery_proxies()
+        # The mobile site sometimes returns a shell with just the item ID.
+        # Retry only those pages, never an explicit access or verification gate.
+        for attempt in range(5):
+            if attempt:
+                time.sleep(0.25 * attempt)
+            html = self._download_webpage(
+                Request(url, proxies=proxies), video_id, fatal=False,
+                note='正在从抖音分享页读取图文与配乐', headers={'User-Agent': MOBILE_USER_AGENT})
+            item = share_note_detail(html, video_id)
+            if item is None:
+                break
+            if item:
+                return share_note_gallery(item)
+        return None
+
     def _real_extract(self, url):
         video_id = self._match_id(url)
         if "/note/" in url or "/slides/" in url:
-            gallery = self._gallery(video_id)
+            gallery = self._gallery(video_id) or self._share_gallery(video_id)
             if gallery:
                 return gallery
-            raise ExtractorError("未读取到这条图文作品，请点「网页登录」确认作品可见、完成验证后重试。", expected=True)
+            raise ExtractorError("抖音暂未返回这条图文的完整信息，请稍后重试，或点「登录」确认作品可见。", expected=True)
         for host in ("api5-normal-c-hl.amemv.com", "aweme.snssdk.com"):
             data = self._download_json(
                 f"https://{host}/aweme/v1/feed/", video_id,

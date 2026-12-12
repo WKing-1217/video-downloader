@@ -1,6 +1,6 @@
-# 视频下载器 Windows v2.1.6
+# 视频下载器 Windows v2.1.7
 
-原生 Qt / PySide6 桌面应用，Windows 支持 Bilibili、抖音、X、Instagram 单视频与 YouTube / Shorts。自动选择当前权限下最高可用画质与音质，完成检查后入库；保留抖音图文、实况与配乐。Android APK 保持 v1.0.5，本次新增平台仅在 Windows 提供。
+原生 Qt / PySide6 桌面应用，Windows 支持 Bilibili、抖音、X、Instagram 单视频与 YouTube / Shorts。自动选择当前权限下最高可用画质与音质，完成检查后入库。与 Android 1.0.10 共享抖音解析逻辑。图文接口未返回作品时，尝试从公开分享页读取同一作品的图片与配乐。实况视频继续使用图文接口提供的原始信息。
 
 v2.1.4 新增 MP3 提取与导出格式设置。双击“预览MP3与格式.bat”可使用隔离的设置与示例文件检查界面。功能与验收记录见 [MP3 与导出格式](EXPORT_REVIEW.md)。
 
